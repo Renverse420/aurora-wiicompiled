@@ -200,6 +200,7 @@ if (AURORA_ENABLE_GX)
   add_executable(gx_frame_interpolation_tests
     gx_frame_interpolation_test.cpp
     ../lib/gx/frame_interpolation.cpp
+    ../lib/gx/scene_motion.cpp
   )
   target_include_directories(gx_frame_interpolation_tests PRIVATE
     ../include
@@ -288,6 +289,7 @@ if (AURORA_ENABLE_GX)
   add_executable(gfx_recording_tests
     gfx_recording_test.cpp
     render_target_layout_test.cpp
+    scene_motion_frames_test.cpp
   )
   target_include_directories(gfx_recording_tests PRIVATE
     ../include
@@ -302,6 +304,24 @@ if (AURORA_ENABLE_GX)
   )
   aurora_copy_runtime_dlls(gfx_recording_tests)
   gtest_discover_tests(gfx_recording_tests)
+
+  add_executable(scene_motion_tests
+    scene_motion_test.cpp
+    ../lib/gx/scene_motion.cpp
+  )
+  target_include_directories(scene_motion_tests PRIVATE ../include ../lib)
+  target_link_libraries(scene_motion_tests PRIVATE gtest gtest_main)
+  gtest_discover_tests(scene_motion_tests)
+
+  add_executable(temporal_plan_tests
+    temporal_plan_test.cpp
+    ../lib/gfx/temporal_plan.cpp
+  )
+  target_include_directories(temporal_plan_tests PRIVATE ../include ../lib)
+  target_compile_definitions(temporal_plan_tests PRIVATE AURORA TARGET_PC=1)
+  target_link_libraries(temporal_plan_tests PRIVATE aurora::core dawn::webgpu_dawn gtest gtest_main)
+  aurora_copy_runtime_dlls(temporal_plan_tests)
+  gtest_discover_tests(temporal_plan_tests)
 
   add_executable(gfx_readback_tests
     gfx_readback_test.cpp

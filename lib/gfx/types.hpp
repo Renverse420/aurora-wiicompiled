@@ -37,10 +37,15 @@ using webgpu::Viewport;
 struct TextureRef;
 using TextureHandle = std::shared_ptr<TextureRef>;
 using AfterSubmitCallback = std::function<void()>;
+namespace detail {
+struct FramePacket;
+}
 // Re-encodes the frame for interpolated presentation slot `slot` into `cmd`.
 struct InterpolationReplay {
   uint32_t slots = 0;
   std::function<void(wgpu::CommandEncoder& cmd, uint32_t slot)> encode;
+  // The frame itself, for DLSS.
+  detail::FramePacket* frame = nullptr;
 };
 using EndFrameCallback =
     std::function<void(wgpu::CommandEncoder&, std::vector<AfterSubmitCallback>, const InterpolationReplay&)>;

@@ -2,6 +2,7 @@
 
 #include "pipeline_cache.hpp"
 #include "types.hpp"
+#include "temporal.hpp"
 #include "tex_palette_conv.hpp"
 #include "texture.hpp"
 
@@ -91,7 +92,15 @@ struct RenderPass {
   wgpu::Texture copySourceNormalTexture;
   uint32_t msaaSamples = 1;
 
+  // The framebuffer this pass draws into, and target pixels per EFB pixel where these are not simply the ratio of the
+  // two sizes (0).
+  temporal::EfbLayer layer = temporal::EfbLayer::Output;
+  Vec2<float> efbScale;
+
   TextureHandle resolveTarget;
+  // Gets the same copy, made from the picture as it was before the 2D layers.
+  TextureHandle resolveTargetWithoutOverlay;
+  bool copyMotion = false;
   GXTexFmt resolveFormat = GX_TF_RGBA8;
   GXPixelFmt resolveSourceFormat = GX_PF_RGBA6_Z24;
   ClipRect resolveRect;
@@ -205,6 +214,8 @@ enum class FrameOpType : uint8_t {
   TextureCopy,
   EncoderTask,
   Readback,
+  // The scene is complete: rebuild it at full size, below the 2D layers of the next pass.
+  JoinLayers,
 };
 
 struct FrameOp {
@@ -245,6 +256,7 @@ struct FramePacket {
   size_t stagingBuffer = 0;
   StagingHighWater copied;
   AuroraStats stats{};
+  temporal::Frame temporalFrame;
 };
 
 } // namespace aurora::gfx::detail

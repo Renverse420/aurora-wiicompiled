@@ -1,5 +1,6 @@
 #include "gx/frame_interpolation.hpp"
 #include "gfx/recording.hpp"
+#include "gfx/temporal.hpp"
 #include "internal.hpp"
 
 #include <gtest/gtest.h>
@@ -37,6 +38,11 @@ std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {
                                   static_cast<uint32_t>(length)}};
 }
 bool uniform_space_available(size_t, size_t, size_t) noexcept { return true; }
+std::pair<std::span<uint8_t>, Range> map_storage(size_t) { return {}; }
+namespace temporal::detail {
+State g_state;
+float g_unitsPerMeter = 1.f;
+} // namespace temporal::detail
 } // namespace aurora::gfx
 
 namespace aurora::gx {
@@ -109,7 +115,8 @@ protected:
               .positionOffset = kPositionOffset,
               .normalOffset = kNormalOffset,
               .indexedMatrices = indexed,
-          });
+          },
+          3);
       staged.push_back(ranges[0].size != 0 ? g_mappedUniforms[ranges[0].offset].data() : nullptr);
     }
     finalize_frame_interpolation();

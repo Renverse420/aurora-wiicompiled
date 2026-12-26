@@ -131,6 +131,10 @@ typedef struct {
 
   // Keeps the window hidden for the whole run without pausing rendering.
   bool startHidden;
+
+  // Folder with NVIDIA's DLSS libraries, nvngx_dlss.dll and nvngx_dlssg.dll. NULL, or without them: next to the
+  // program.
+  const char* dlssPath;
 } AuroraConfig;
 
 typedef enum {

@@ -3,6 +3,7 @@
 #include "../gfx/presentation.hpp"
 #include "../gfx/recording.hpp"
 #include "../gfx/resources.hpp"
+#include "../gfx/temporal.hpp"
 #include "../internal.hpp"
 #include "dolphin/gd/GDGeometry.h"
 #include "dolphin/gx/GXAurora.h"
@@ -22,6 +23,7 @@
 #include <cmath>
 #include <cstdint>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -144,6 +146,8 @@ struct DrawCache {
   uint32_t interpUniformBase = UINT32_MAX;
   u32 interpCurrentMatrix = 0;
   bool interpRecorded = false;
+  // DLSS: the rows that lead the block's vertices into the previous picture.
+  std::optional<u32> motionRows;
 };
 DrawCache sDrawCache;
 
@@ -320,6 +324,108 @@ bool draw_fits_staging(size_t vertBytes, size_t indexBytes) noexcept {
     Log.warn("The frame's staging buffers are full; skipping draws ({} skipped so far)", sSkippedDraws);
   }
   return false;
+}
+
+// How a draw joins with what is behind it.
+struct SurfaceKind {
+  bool opaque = false;
+  bool writesDepth = false;
+  bool blended = false;
+  bool added = false;
+  bool scaledByAlpha = false;
+};
+
+SurfaceKind surface_kind() noexcept {
+  const auto& state = g_gxState;
+  SurfaceKind kind{.writesDepth = state.depthCompare && state.depthUpdate};
+  switch (state.blendMode) {
+  case GX_BM_BLEND:
+    kind.opaque = state.blendFacSrc == GX_BL_ONE && state.blendFacDst == GX_BL_ZERO;
+    kind.blended = state.blendFacDst == GX_BL_INVSRCALPHA;
+    kind.added = state.blendFacDst == GX_BL_ONE;
+    kind.scaledByAlpha = state.blendFacSrc == GX_BL_SRCALPHA;
+    break;
+  case GX_BM_LOGIC:
+    kind.opaque = state.blendOp == GX_LO_COPY;
+    break;
+  case GX_BM_SUBTRACT:
+    break;
+  default:
+    kind.opaque = true;
+    break;
+  }
+  return kind;
+}
+
+// Whether the draw's view is only a part of the picture, as in split screen.
+bool is_partial_view() noexcept {
+  const auto& picture = gfx::temporal::state().scene.visible;
+  const auto& view = g_gxState.renderViewport;
+  return view.width + 1.f < static_cast<f32>(picture.x) || view.height + 1.f < static_cast<f32>(picture.y);
+}
+
+// DrawImmediateData::motion for the draw about to be recorded.
+u32 motion_word(const std::optional<u32>& rows) noexcept {
+  const auto target = gfx::motion_target();
+  if (target == gfx::MotionTarget::None) {
+    return 0;
+  }
+  u32 word = 0;
+  if (target == gfx::MotionTarget::Scene) {
+    if (g_gxState.projType == GX_PERSPECTIVE) {
+      word = MotionJittered;
+    } else {
+      const auto [memory, range] = gfx::map_storage(sizeof(DrawPlacement));
+      if (!memory.empty()) {
+        const auto placement = draw_placement();
+        std::memcpy(memory.data(), &placement, sizeof(placement));
+        word = MotionPlaced | static_cast<u32>(range.offset / sizeof(u32));
+      }
+    }
+  }
+  if (!g_gxState.colorUpdate) {
+    return word;
+  }
+  const auto kind = surface_kind();
+  auto mode = MotionMode::None;
+  word |= kind.scaledByAlpha ? MotionScaledByAlpha : 0;
+  if (target == gfx::MotionTarget::Coverage) {
+    mode = kind.opaque    ? MotionMode::Covers
+           : kind.blended ? MotionMode::CoversBlended
+           : kind.added   ? MotionMode::CoversAdded
+                          : MotionMode::None;
+  } else if (g_gxState.projType != GX_PERSPECTIVE) {
+    // A picture drawn back with its depth is one: the time trial ghost.
+    mode = g_gxState.zTextureOp != GX_ZT_DISABLE ? MotionMode::Copied : MotionMode::None;
+  } else if (rows) {
+    mode = kind.opaque || kind.writesDepth ? MotionMode::Moved
+           : kind.blended                  ? MotionMode::MovedWhereOpaque
+           : kind.added                    ? MotionMode::MovedWhereBright
+                                           : MotionMode::None;
+    word |= *rows | (is_partial_view() ? MotionPartialView : 0);
+  }
+  return word | static_cast<u32>(mode) << MotionModeShift;
+}
+
+// While DLSS runs: directs the draw about to be recorded to the scene or to the 2D layers over it, which the game tells
+// apart by the viewport's depth range.
+void select_layer() noexcept {
+  if (!gfx::temporal::active()) {
+    return;
+  }
+  constexpr f32 Tolerance = 0.001f;
+  const auto& viewport = g_gxState.logicalViewport;
+  const f32 start = gfx::temporal::scene_depth_start();
+  const auto layer = viewport.znear >= start - Tolerance  ? gfx::DrawLayer::Scene
+                     : viewport.zfar <= start + Tolerance ? gfx::DrawLayer::Overlay
+                                                          : gfx::DrawLayer::Unknown;
+  const auto left = static_cast<s32>(std::floor(viewport.left));
+  const auto top = static_cast<s32>(std::floor(viewport.top));
+  gfx::select_draw_layer(layer, g_gxState.projType == GX_PERSPECTIVE,
+                         {.x = left,
+                          .y = top,
+                          .width = static_cast<s32>(std::ceil(viewport.left + viewport.width)) - left,
+                          .height = static_cast<s32>(std::ceil(viewport.top + viewport.height)) - top});
 }
 
 u8 line_mode_for_prim(GXPrimitive prim) noexcept {
@@ -624,6 +730,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     state.dirty &= ~DirtyUniform;
     cache.interpUniformBase = UINT32_MAX;
     cache.interpRecorded = false;
+    cache.motionRows.reset();
     if (recordInterpolation) {
       const size_t projectionOffset = 16 + (cache.shaderInfo.lineMode != 0 ? 16 : 0);
       const size_t positionOffset = projectionOffset + sizeof(Mat4x4<float>);
@@ -648,16 +755,22 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
               .normalOffset = normalOffset,
               .currentMatrix = std::min<size_t>(state.currentPnMtx, MaxPnMtx - 1),
               .indexedMatrices = indexedMatrices,
-          });
+          },
+          vtxCount);
       if (ranges[0].size != 0) {
         cache.interpUniformBase = ranges[0].offset;
       }
       cache.interpRecorded = true;
       cache.interpCurrentMatrix = state.currentPnMtx;
+      if (gfx::motion_target() == gfx::MotionTarget::Scene) {
+        const auto kind = surface_kind();
+        cache.motionRows = stage_motion_rows(kind.opaque && kind.writesDepth);
+      }
     }
   } else if (interpolate && cache.interpRecorded && vertices != nullptr) {
-    extend_interpolation_draw(usage.mask);
+    extend_interpolation_draw(usage.mask, vtxCount);
   }
+  immediates.motion = motion_word(cache.motionRows);
   if (cache.config.shaderConfig.fogRangeEnabled) {
     const auto key = fog_range_lut_key();
     if (!cache.hasFogRange || cache.fogRangeKey != key) {
@@ -742,6 +855,8 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     return;
   }
 
+  // First of all: it changes the target and the pass, and so what this draw can be merged with.
+  select_layer();
   const bool cleanState = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
                           prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
@@ -804,7 +919,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     lastDraw->vtxCount += vtxCount;
     lastDraw->indexCount += numIndices;
     if (sDrawCache.interpRecorded && frame_interpolation_active() && vtxCount != 0) {
-      extend_interpolation_draw(pn_mtx_usage(vertexData.data(), vtxCount, vtxSize).mask);
+      extend_interpolation_draw(pn_mtx_usage(vertexData.data(), vtxCount, vtxSize).mask, vtxCount);
     }
     gfx::detail::increment_merged_draw_count();
     return;
@@ -1046,6 +1161,7 @@ void handle_aurora(ByteReader& reader) noexcept {
       vtxSize = calc_vtx_size(fmt);
     }
     const u32 totalVtxBytes = vtxCount * vtxSize;
+    select_layer();
     if (!draw_fits_staging(totalVtxBytes, idxBytes)) {
       reader.skip(idxBytes);
       reader.skip(totalVtxBytes);

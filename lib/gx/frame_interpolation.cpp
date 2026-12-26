@@ -4,6 +4,8 @@
 #include "aurora/aurora.h"
 #include "aurora/gfx.h"
 #include "../gfx/recording.hpp"
+#include "../gfx/temporal.hpp"
+#include "scene_motion.hpp"
 
 // Guest matrices really do carry NaN/Inf, and the isfinite guards here keep them
 // out of the MatchEdge sort. Needs -fno-finite-math-only (see runtime/CMakeLists.txt).
@@ -14,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -176,6 +179,11 @@ struct FrameTransformEntry {
   // on where they will be. Not for indexed draws: PNMTXIDX slot identity pairs those.
   Mat3x4<float> predictedPosition{};
   bool hasPrediction = false;
+  // For DLSS: the draw's vertices with those merged into it, whether it takes part in the vote on the camera's
+  // movement, and where to write its rows (in the mapped storage staging, null without).
+  uint32_t vertices = 0;
+  bool solid = false;
+  uint8_t* motionRows = nullptr;
 };
 
 struct Quaternion {
@@ -197,6 +205,13 @@ struct PendingUniformInterpolation {
   uint32_t denominator = 1;
   bool indexedMatrices = false;
 };
+
+// The viewports behind the viewport identities of the frame being recorded, for DLSS.
+struct ViewArea {
+  HashType viewport = 0;
+  gfx::Viewport area{};
+};
+std::vector<ViewArea> s_viewAreas;
 
 std::vector<FrameTransformEntry> s_previousFrameTransforms;
 std::vector<FrameTransformEntry> s_currentFrameTransforms;
@@ -1022,15 +1037,16 @@ void begin_frame_interpolation() noexcept {
     s_previousInterpolationFps = targetFps;
   }
   // The presenter drops every slot on a display no faster than the native frame rate, so such
-  // frames skip matching and staging altogether.
-  const bool recording = targetFps != 0 && aurora_display_shows_interpolation();
-  detail::g_frameInterpolationRecording.store(recording, std::memory_order_release);
+  // frames skip matching and staging altogether. DLSS needs the previous transforms in any case, and its own generated
+  // frames take the place of the slots.
+  const bool slots =
+      targetFps != 0 && aurora_display_shows_interpolation() && gfx::temporal::state().generatedFrames == 0;
+  detail::g_frameInterpolationRecording.store(slots || gfx::temporal::active(), std::memory_order_release);
   // Latch the slot count for the frame starting here; see s_activeInterpolationSamples
   // for why it cannot move again until the seal.
   s_activeInterpolationSamples.store(
-      recording ? std::min(s_interpolationSampleTarget.load(std::memory_order_acquire),
-                           maximum_interpolation_samples())
-                : 0,
+      slots ? std::min(s_interpolationSampleTarget.load(std::memory_order_acquire), maximum_interpolation_samples())
+            : 0,
       std::memory_order_release);
   // Normally empty (finalize swapped and recycled); an aborted frame can leave
   // entries behind, whose matrix blocks go back to the pool here.
@@ -1047,6 +1063,7 @@ void begin_frame_interpolation() noexcept {
   clear_index_map_keep_nodes(s_currentTransformIndices, s_previousFrameTransforms.size());
   clear_index_map_keep_nodes(s_currentStableTransformIndices, s_previousFrameTransforms.size());
   s_pendingUniformInterpolations.clear();
+  s_viewAreas.clear();
   s_perspectiveCandidates = 0;
   s_perspectiveMatchable = 0;
   s_perspectiveMatches = 0;
@@ -1054,15 +1071,248 @@ void begin_frame_interpolation() noexcept {
   s_frameInterpolationReplaySafe.store(true, std::memory_order_release);
 }
 
+namespace {
+// Where a palette slot's matrix was in the previous frame, as far as another draw with the same matrix tells.
+struct ResolvedSlot {
+  const Mat3x4<float>* position = nullptr;
+  const Mat3x4<float>* normal = nullptr;
+};
+
+// What the draws of one view say about its camera.
+struct ViewMotion {
+  HashType viewport = 0;
+  gfx::Viewport area{};
+  CameraMotionVote vote;
+  std::optional<Affine> camera;
+  Mat4x4<float> projection{};
+  Mat4x4<float> previousProjection{};
+  bool hasPreviousProjection = false;
+  uint64_t vertices = 0;
+  uint64_t matchedVertices = 0;
+  // Nothing in the previous picture belongs to this view: it is new, or the camera was put elsewhere.
+  bool cut = true;
+};
+std::vector<ViewMotion> s_views;
+
+ViewMotion& view_of(HashType viewport) {
+  const auto it = std::ranges::find(s_views, viewport, &ViewMotion::viewport);
+  if (it != s_views.end()) {
+    return *it;
+  }
+  const auto area = std::ranges::find(s_viewAreas, viewport, &ViewArea::viewport);
+  return s_views.emplace_back(
+      ViewMotion{.viewport = viewport, .area = area != s_viewAreas.end() ? area->area : gfx::Viewport{}});
+}
+
+// Pairs draws of the same geometry and material that the interpolation left alone.
+void match_the_rest(std::vector<size_t>& partners) {
+  static std::unordered_map<HashType, std::vector<size_t>> unmatched;
+  static std::vector<uint8_t> taken;
+  clear_index_map_keep_nodes(unmatched, s_previousFrameTransforms.size());
+  taken.assign(s_previousFrameTransforms.size(), 0);
+  for (const size_t previous : partners) {
+    if (previous < taken.size()) {
+      taken[previous] = 1;
+    }
+  }
+  for (size_t i = 0; i < s_previousFrameTransforms.size(); ++i) {
+    if (taken[i] == 0) {
+      unmatched[s_previousFrameTransforms[i].identity.combined].push_back(i);
+    }
+  }
+  for (size_t i = 0; i < partners.size(); ++i) {
+    const auto& entry = s_currentFrameTransforms[i];
+    if (partners[i] != SIZE_MAX || entry.motionRows == nullptr) {
+      continue;
+    }
+    const auto group = unmatched.find(entry.identity.combined);
+    if (group == unmatched.end()) {
+      continue;
+    }
+    float shortest = std::numeric_limits<float>::infinity();
+    size_t nearest = SIZE_MAX;
+    for (const size_t candidate : group->second) {
+      if (taken[candidate] != 0) {
+        continue;
+      }
+      const float distance = snapshot_match_distance_squared(s_previousFrameTransforms[candidate], entry.transform);
+      if (distance < shortest) {
+        shortest = distance;
+        nearest = candidate;
+      }
+    }
+    if (nearest != SIZE_MAX) {
+      partners[i] = nearest;
+      taken[nearest] = 1;
+    }
+  }
+}
+
+size_t first_slot(uint16_t mask) noexcept { return static_cast<size_t>(std::countr_zero(mask)); }
+
+// Whether two poses can belong to one object that moved, and was not put elsewhere.
+bool moved_on(const FrameTransformSnapshot& previous, const FrameTransformSnapshot& current) noexcept {
+  if (static_cast<bool>(previous.indexedMatrices) != static_cast<bool>(current.indexedMatrices)) {
+    return false;
+  }
+  if (!current.indexedMatrices) {
+    return within_motion_gate(previous.position, current.position);
+  }
+  if (previous.usedMatrixMask != current.usedMatrixMask || current.usedMatrixMask == 0) {
+    return false;
+  }
+  const size_t slot = first_slot(current.usedMatrixMask);
+  return within_motion_gate(previous.indexedMatrices->position[slot], current.indexedMatrices->position[slot]);
+}
+
+HashType pose_key(const Mat3x4<float>& pose, HashType viewport) noexcept {
+  return combine_identity(xxh3_hash_s(&pose, sizeof(pose)), viewport);
+}
+
+// Writes the rows of every draw of the scene. `resolvedSlots` holds MaxPnMtx entries for each skinned draw, which
+// `paletteDrawIndex` numbers.
+void write_scene_motion(const std::vector<size_t>& matches, const std::vector<int32_t>& paletteDrawIndex,
+                        const std::vector<ResolvedSlot>& resolvedSlots) {
+  static std::vector<size_t> partners;
+  static std::unordered_map<HashType, size_t> poseOwners;
+  partners = matches;
+  poseOwners.clear();
+  match_the_rest(partners);
+
+  for (size_t i = 0; i < s_currentFrameTransforms.size(); ++i) {
+    const auto& entry = s_currentFrameTransforms[i];
+    if (entry.motionRows == nullptr) {
+      continue;
+    }
+    const auto& current = entry.transform;
+    auto& view = view_of(current.viewportIdentity);
+    view.vertices += entry.vertices;
+    view.projection = current.projection;
+    if (partners[i] == SIZE_MAX) {
+      continue;
+    }
+    const auto& previous = s_previousFrameTransforms[partners[i]].transform;
+    if (!moved_on(previous, current)) {
+      partners[i] = SIZE_MAX;
+      continue;
+    }
+    view.matchedVertices += entry.vertices;
+    if (!view.hasPreviousProjection) {
+      view.previousProjection = previous.projection;
+      view.hasPreviousProjection = true;
+    }
+    if (!current.indexedMatrices) {
+      poseOwners.try_emplace(pose_key(current.position, current.viewportIdentity), partners[i]);
+      if (entry.solid) {
+        view.vote.add(previous.position, current.position, entry.vertices);
+      }
+    }
+  }
+  for (auto& view : s_views) {
+    view.camera = view.vote.decide();
+    view.cut =
+        view.matchedVertices * 2 < view.vertices || (view.camera && looks_elsewhere(view.projection, *view.camera));
+  }
+
+  for (size_t i = 0; i < s_currentFrameTransforms.size(); ++i) {
+    const auto& entry = s_currentFrameTransforms[i];
+    if (entry.motionRows == nullptr) {
+      continue;
+    }
+    const auto& current = entry.transform;
+    const auto& view = view_of(current.viewportIdentity);
+    const auto* previous = partners[i] != SIZE_MAX ? &s_previousFrameTransforms[partners[i]].transform : nullptr;
+    const auto& oldProjection = view.hasPreviousProjection ? view.previousProjection : current.projection;
+    // Something new, or something not found: it stood still while the camera moved.
+    const auto from_camera = [&](const Mat3x4<float>& pose) {
+      return motion_rows(oldProjection, view.camera ? view.camera->after(Affine::from(pose)).to_float() : pose);
+    };
+    if (!current.indexedMatrices) {
+      if (previous == nullptr) {
+        // Another part of the same object may have been found.
+        const auto owner = poseOwners.find(pose_key(current.position, current.viewportIdentity));
+        previous = owner != poseOwners.end() ? &s_previousFrameTransforms[owner->second].transform : nullptr;
+      }
+      const auto rows = view.cut ? motion_rows_without_past(current.projection, current.position)
+                        : previous != nullptr
+                            ? motion_rows(previous->projection, previous_pose(previous->position, current.position))
+                            : from_camera(current.position);
+      std::memcpy(entry.motionRows, rows.data(), sizeof(rows));
+      continue;
+    }
+    const int32_t palette = i < paletteDrawIndex.size() ? paletteDrawIndex[i] : -1;
+    std::array<MotionRows, MaxPnMtx> rows{};
+    for (size_t slot = 0; slot < MaxPnMtx; ++slot) {
+      if ((current.usedMatrixMask & (1u << slot)) == 0) {
+        continue;
+      }
+      const auto& pose = current.indexedMatrices->position[slot];
+      const Mat3x4<float>* oldPose = nullptr;
+      if (previous != nullptr) {
+        oldPose = &previous->indexedMatrices->position[slot];
+      } else if (palette >= 0) {
+        oldPose = resolvedSlots[static_cast<size_t>(palette) * MaxPnMtx + slot].position;
+        if (oldPose != nullptr && !within_motion_gate(*oldPose, pose)) {
+          // Put elsewhere, as moved_on found for the draw itself.
+          oldPose = nullptr;
+        }
+      }
+      rows[slot] = view.cut ? motion_rows_without_past(current.projection, pose)
+                   : oldPose != nullptr
+                       ? motion_rows(previous != nullptr ? previous->projection : oldProjection, *oldPose)
+                       : from_camera(pose);
+    }
+    std::memcpy(entry.motionRows, rows.data(), sizeof(rows));
+  }
+}
+} // namespace
+
+void describe_scene_motion(gfx::temporal::Frame& frame) noexcept {
+  frame.views.clear();
+  // With several views each cut one sends its own pixels out of the picture; only when none is left nothing is.
+  frame.reset = std::ranges::all_of(s_views, &ViewMotion::cut);
+  for (const auto& view : s_views) {
+    const auto camera =
+        camera_matrices(view.projection, view.hasPreviousProjection ? view.previousProjection : view.projection,
+                        view.camera.value_or(Affine::from({{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}})));
+    if (!camera) {
+      frame.views.clear();
+      return;
+    }
+    constexpr float UsualNearPlane = 0.1f;
+    frame.views.push_back({
+        .area = view.area,
+        .camera =
+            {
+                .viewToClip = camera->viewToClip,
+                .clipToView = camera->clipToView,
+                .clipToPreviousClip = camera->clipToPreviousClip,
+                .previousClipToClip = camera->previousClipToClip,
+                .nearPlane = camera->nearPlane,
+                .farPlane = camera->farPlane,
+                .fieldOfView = camera->fieldOfView,
+                .aspectRatio = camera->aspectRatio,
+                .depthScale = camera->nearPlane / gfx::temporal::units_per_meter() / UsualNearPlane,
+            },
+        .reset = view.cut,
+        .vertices = view.vertices,
+    });
+  }
+}
+
 void finalize_frame_interpolation() noexcept {
+  s_views.clear();
   // A frame reported late seals without inserted slots, so the encode phase renders
   // the native frame only. Its transforms still seed the next frame's matching.
-  if (s_dropInterpolationAtSeal.exchange(false, std::memory_order_acq_rel)) {
+  const bool late = s_dropInterpolationAtSeal.exchange(false, std::memory_order_acq_rel);
+  if (late) {
     s_diagLateSealDrops.fetch_add(1, std::memory_order_relaxed);
-    s_hasInterpolatedFrame.store(false, std::memory_order_release);
     s_pendingUniformInterpolations.clear();
-    retire_frame_transforms();
-    return;
+    if (!gfx::temporal::active()) {
+      s_hasInterpolatedFrame.store(false, std::memory_order_release);
+      retire_frame_transforms();
+      return;
+    }
   }
   // Below this bound a direct all-pairs build is cheaper than setting up the
   // spatial grid; the produced edge set is identical either way.
@@ -1466,10 +1716,6 @@ void finalize_frame_interpolation() noexcept {
       uint32_t palette = 0;
       uint32_t slot = 0;
     };
-    struct ResolvedSlot {
-      const Mat3x4<float>* position = nullptr;
-      const Mat3x4<float>* normal = nullptr;
-    };
     static std::vector<PaletteSlotKey> paletteSlotKeys;
     static std::vector<ResolvedSlot> resolvedSlots;
     static std::vector<size_t> resolvedProjectionEntry;
@@ -1548,6 +1794,10 @@ void finalize_frame_interpolation() noexcept {
         }
       }
       runStart = runEnd;
+    }
+
+    if (gfx::temporal::active()) {
+      write_scene_motion(currentToPrevious, paletteDrawIndex, resolvedSlots);
     }
 
     for (const auto& task : s_pendingUniformInterpolations) {
@@ -1780,7 +2030,7 @@ void finalize_frame_interpolation() noexcept {
           [&](size_t index) { interpolatePendingUniform(s_pendingUniformInterpolations[index]); });
     }
   }
-  s_hasInterpolatedFrame.store(eligible, std::memory_order_release);
+  s_hasInterpolatedFrame.store(eligible && !late, std::memory_order_release);
   s_pendingUniformInterpolations.clear();
   // The index maps are emptied node-preservingly by the next
   // begin_frame_interpolation.
@@ -1821,10 +2071,15 @@ uint32_t interpolated_frame_count() noexcept {
   return s_activeInterpolationSamples.load(std::memory_order_acquire);
 }
 
+uint32_t staged_interpolated_frames() noexcept { return s_activeInterpolationSamples.load(std::memory_order_acquire); }
+
 void drop_pending_frame_interpolation_uniforms() noexcept {
   // Pending tasks hold raw pointers into the mapped uniform staging range, so anything
   // that unmaps or rotates that buffer first has to drop the tasks.
   s_pendingUniformInterpolations.clear();
+  for (auto& entry : s_currentFrameTransforms) {
+    entry.motionRows = nullptr;
+  }
 }
 
 void mark_frame_interpolation_replay_unsafe() noexcept {
@@ -1838,10 +2093,30 @@ bool frame_interpolation_replay_safe() noexcept {
   return s_frameInterpolationReplaySafe.load(std::memory_order_acquire);
 }
 
-void extend_interpolation_draw(uint16_t usedPnMtxMask) noexcept {
+std::optional<uint32_t> stage_motion_rows(bool solid) noexcept {
+  if (s_currentFrameTransforms.empty()) {
+    return std::nullopt;
+  }
+  auto& entry = s_currentFrameTransforms.back();
+  const auto [memory, range] = gfx::map_storage(sizeof(MotionRows) * (entry.transform.indexedMatrices ? MaxPnMtx : 1));
+  const uint32_t place = range.offset / sizeof(uint32_t);
+  if (memory.empty() || (place & ~MotionRowsMask) != 0) {
+    return std::nullopt;
+  }
+  entry.motionRows = memory.data();
+  entry.solid = solid;
+  const HashType viewport = entry.transform.viewportIdentity;
+  if (std::ranges::find(s_viewAreas, viewport, &ViewArea::viewport) == s_viewAreas.end()) {
+    s_viewAreas.push_back({viewport, g_gxState.logicalViewport});
+  }
+  return place;
+}
+
+void extend_interpolation_draw(uint16_t usedPnMtxMask, uint32_t vertices) noexcept {
   if (s_currentFrameTransforms.empty()) {
     return;
   }
+  s_currentFrameTransforms.back().vertices += vertices;
   auto& snapshot = s_currentFrameTransforms.back().transform;
   if (!snapshot.indexedMatrices) {
     // One-matrix draws all read the current matrix index, which a merge cannot
@@ -1865,9 +2140,10 @@ void extend_interpolation_draw(uint16_t usedPnMtxMask) noexcept {
   snapshot.usedMatrixMask |= addedSlots;
 }
 
-std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
-    const FrameInterpolationDrawIdentity& drawIdentity, const Mat4x4<float>& projection,
-    uint16_t usedPnMtxMask, const InterpolatedUniformLayout& uniformLayout) noexcept {
+std::array<gfx::Range, MaxInterpolatedFrames>
+record_interpolation_draw(const FrameInterpolationDrawIdentity& drawIdentity, const Mat4x4<float>& projection,
+                          uint16_t usedPnMtxMask, const InterpolatedUniformLayout& uniformLayout,
+                          uint32_t vertices) noexcept {
   // Split-screen cameras can draw identical meshes in unrelated view spaces.
   // Scope exact, material-only and sibling-palette history to the guest viewport.
   // Logical coordinates keep render-scale changes out of the camera identity.
@@ -1907,6 +2183,7 @@ std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
   s_currentFrameTransforms.emplace_back(FrameTransformEntry{
       .identity = identity,
       .transform = std::move(snapshot),
+      .vertices = vertices,
   });
   s_currentTransformIndices[identity.combined].push_back(currentTransformIndex);
   const HashType stableIdentity = stable_identity(identity);

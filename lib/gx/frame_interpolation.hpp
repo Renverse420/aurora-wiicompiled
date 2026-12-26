@@ -5,6 +5,11 @@
 #include "aurora/gfx.h"
 
 #include <atomic>
+#include <optional>
+
+namespace aurora::gfx::temporal {
+struct Frame;
+}
 
 // Frame interpolation: generates intermediate presentation frames between two consecutive 60 Hz
 // guest frames by re-staging each perspective draw's uniform block with interpolated transforms.
@@ -75,6 +80,8 @@ void finalize_frame_interpolation() noexcept;
 void get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnostics& diagnostics) noexcept;
 bool has_interpolated_frame() noexcept;
 uint32_t interpolated_frame_count() noexcept;
+// Copies staged for each draw of the frame being recorded.
+uint32_t staged_interpolated_frames() noexcept;
 void mark_frame_interpolation_replay_unsafe() noexcept;
 // Drops the interpolation tasks staged into the currently mapped uniform range. Required of
 // anything that unmaps or rotates that range before the frame is finalized.
@@ -83,13 +90,22 @@ bool frame_interpolation_replay_safe() noexcept;
 
 // Records one perspective draw and maps its intermediate uniform copies, returning the mapped
 // range per slot (empty when the draw has no counterpart). Called by build_uniform.
-std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
-    const FrameInterpolationDrawIdentity& identity, const Mat4x4<float>& projection,
-    uint16_t usedPnMtxMask, const InterpolatedUniformLayout& uniformLayout) noexcept;
+std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(const FrameInterpolationDrawIdentity& identity,
+                                                                        const Mat4x4<float>& projection,
+                                                                        uint16_t usedPnMtxMask,
+                                                                        const InterpolatedUniformLayout& uniformLayout,
+                                                                        uint32_t vertices) noexcept;
+
+// For DLSS: reserves the rows that lead the vertices of the draw recorded last into the previous picture, which are
+// written when the frame is complete. Returns their place in the storage buffer in words. `solid` draws tell how the
+// camera moved.
+std::optional<uint32_t> stage_motion_rows(bool solid) noexcept;
+// Says what is known about the scene's movement once the frame is complete.
+void describe_scene_motion(gfx::temporal::Frame& frame) noexcept;
 
 // Folds a merged draw back into the snapshot of the draw it joined. aurora renders merged
 // primitives through the first one's uniform block, so without this the merged-in bones tear.
-void extend_interpolation_draw(uint16_t usedPnMtxMask) noexcept;
+void extend_interpolation_draw(uint16_t usedPnMtxMask, uint32_t vertices) noexcept;
 
 bool interpolate_transform(const Mat3x4<float>& previous, const Mat3x4<float>& current,
                            float weight, Mat3x4<float>& output) noexcept;

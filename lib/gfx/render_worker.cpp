@@ -32,6 +32,15 @@ void complete_sync(const std::shared_ptr<SyncState>& sync) {
   sync->cv.notify_all();
 }
 
+void run(QueueItem& item) {
+  if (item.work) {
+    ZoneScopedN("QueueItem work");
+    item.work();
+  }
+  complete_sync(item.sync);
+  g_pendingItems.fetch_sub(1, std::memory_order_acq_rel);
+}
+
 void worker_main(std::stop_token token) {
   g_workerThreadId = std::this_thread::get_id();
 
@@ -45,12 +54,7 @@ void worker_main(std::stop_token token) {
       continue;
     }
 
-    if (item->work) {
-      ZoneScopedN("QueueItem work");
-      item->work();
-    }
-    complete_sync(item->sync);
-    g_pendingItems.fetch_sub(1, std::memory_order_acq_rel);
+    run(*item);
     if (item->type == ItemType::Shutdown) {
       break;
     }
@@ -105,6 +109,27 @@ std::optional<QueueItem> BoundedQueue::pop_for(std::chrono::milliseconds timeout
   thread::wait_for(m_notEmpty, lock, timeout, [&] { return m_closed || m_size != 0; });
   closed = m_closed && m_size == 0;
   if (m_size == 0) {
+    return std::nullopt;
+  }
+  auto item = std::move(m_items[m_head]);
+  m_head = (m_head + 1) % m_items.size();
+  --m_size;
+  lock.unlock();
+  m_notFull.notify_one();
+  return item;
+}
+
+std::optional<QueueItem> BoundedQueue::pop_ahead(std::chrono::steady_clock::time_point deadline) {
+  // A timed wait can end this much too late.
+  constexpr auto Oversleep = std::chrono::milliseconds{1};
+  std::unique_lock lock{m_mutex};
+  thread::wait_for(m_notEmpty, lock, deadline - Oversleep - std::chrono::steady_clock::now(),
+                   [&] { return m_closed || m_size != 0; });
+  if (m_size == 0) {
+    return std::nullopt;
+  }
+  const auto type = m_items[m_head].type;
+  if (type != ItemType::BeginFrame && type != ItemType::EncodePass && type != ItemType::SubmitScene) {
     return std::nullopt;
   }
   auto item = std::move(m_items[m_head]);
@@ -241,6 +266,24 @@ void enqueue_encode_pass(uint64_t frameId, uint32_t passIndex, WorkCallback work
       .passIndex = passIndex,
       .work = std::move(work),
   });
+}
+
+void enqueue_submit_scene(uint64_t frameId, WorkCallback work) {
+  enqueue({
+      .type = ItemType::SubmitScene,
+      .frameId = frameId,
+      .work = std::move(work),
+  });
+}
+
+void run_ahead(std::chrono::steady_clock::time_point deadline) {
+  while (is_worker_thread() && std::chrono::steady_clock::now() < deadline) {
+    auto item = g_queue.pop_ahead(deadline);
+    if (!item) {
+      return;
+    }
+    run(*item);
+  }
 }
 
 void enqueue_end_frame(uint64_t frameId, WorkCallback work) {

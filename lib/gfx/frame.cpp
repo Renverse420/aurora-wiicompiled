@@ -11,10 +11,12 @@
 #include "recording.hpp"
 #include "render_worker.hpp"
 #include "resource_cache.hpp"
+#include "temporal.hpp"
 #include "tex_copy_conv.hpp"
 #include "tex_palette_conv.hpp"
 #include "texture_replacement.hpp"
 #include "../gx/gx.hpp"
+#include "../gx/pipeline.hpp"
 #ifdef AURORA_ENABLE_RMLUI
 #include "../rmlui/pipeline.hpp"
 #endif
@@ -339,7 +341,9 @@ wgpu::TextureFormat depth_format() noexcept { return webgpu::g_graphicsConfig.de
 
 uint32_t sample_count() noexcept { return webgpu::g_graphicsConfig.msaaSamples; }
 
-RenderTargetLayout scene_render_target_layout() noexcept {
+RenderTargetLayout scene_render_target_layout() noexcept { return scene_render_target_layout(temporal::active()); }
+
+RenderTargetLayout scene_render_target_layout(bool motion) noexcept {
   RenderTargetLayout layout{
       .colorAttachmentCount = 1,
       .colorAttachments = {{{
@@ -357,6 +361,14 @@ RenderTargetLayout scene_render_target_layout() noexcept {
         .format = webgpu::g_normalBuffer.format,
         .width = webgpu::g_normalBuffer.size.width,
         .height = webgpu::g_normalBuffer.size.height,
+    };
+  }
+  if (motion) {
+    layout.colorAttachments[layout.colorAttachmentCount++] = {
+        .semantic = ColorAttachmentSemantic::Motion,
+        .format = webgpu::MotionBufferFormat,
+        .width = webgpu::g_sceneBuffers.motion.size.width,
+        .height = webgpu::g_sceneBuffers.motion.size.height,
     };
   }
   finalize_render_target_layout(layout);
@@ -616,6 +628,7 @@ void initialize() {
 void shutdown() {
   render_worker::synchronize();
   render_worker::shutdown();
+  temporal::shutdown();
   g_processEventsQueued.store(false, std::memory_order_release);
   g_lastPresentNs.store(0, std::memory_order_release);
   g_presentPeriodNs.store(0, std::memory_order_release);
@@ -691,6 +704,15 @@ bool wait_for_staging_buffer(size_t slot) {
   }
 }
 
+// Render worker. Once for each frame, by whoever needs the frame's data on its way first.
+void unmap_staging_buffer(size_t slot) {
+  if (g_mappingStates[slot].load(std::memory_order_acquire) == BufferMapState::Unmapped) {
+    return;
+  }
+  g_stagingBuffers[slot].Unmap();
+  g_mappingStates[slot].store(BufferMapState::Unmapped, std::memory_order_release);
+}
+
 size_t acquire_frame_slot() {
   ZoneScopedN("Acquire frame slot");
   const auto waitStart = PresentClock::now();
@@ -762,10 +784,13 @@ bool begin_frame() {
   begin_recording(frame, frameSlot);
   begin_pipeline_frame();
   gx::begin_frame_interpolation();
-  render_worker::enqueue_begin_frame(frame.frameId, [frameSlot] {
+  const bool followsInterpolatedFrames = temporal::active() && gx::staged_interpolated_frames() != 0;
+  render_worker::enqueue_begin_frame(frame.frameId, [frameSlot, followsInterpolatedFrames] {
     constexpr wgpu::CommandEncoderDescriptor EncoderDescriptor{.label = "Redraw encoder"};
     g_framePackets[frameSlot].encoder = g_device.CreateCommandEncoder(&EncoderDescriptor);
     webgpu::gpu_prof::frame_begin(g_framePackets[frameSlot].encoder);
+    temporal::begin_encoding();
+    gx::g_drawsWithoutCopiesAreStill = followsInterpolatedFrames;
   });
   g_cpuFrameStart = PresentClock::now();
   return true;
@@ -797,15 +822,23 @@ void end_frame(EndFrameCallback callback) {
   ++g_frameIndex;
   // Interpolated copies are written into the mapped staging buffer, so this precedes the unmap.
   gx::finalize_frame_interpolation();
+  if (temporal::active()) {
+    gx::describe_scene_motion(frame.temporalFrame);
+  }
   const uint32_t interpolationSlots =
       gx::has_interpolated_frame() && gx::frame_interpolation_replay_safe() ? gx::interpolated_frame_count() : 0;
 
   const size_t stagingSlot = frame.stagingBuffer;
+  if (temporal::state().generatedFrames != 0 && interpolationSlots == 0) {
+    render_worker::enqueue_submit_scene(frameId, [frameSlot, stagingSlot] {
+      unmap_staging_buffer(stagingSlot);
+      temporal::submit_scene(g_framePackets[frameSlot]);
+    });
+  }
   render_worker::enqueue_end_frame(frameId, [frameSlot, stagingSlot, interpolationSlots,
                                              callback = std::move(callback)]() mutable {
     auto& packet = g_framePackets[frameSlot];
-    g_stagingBuffers[stagingSlot].Unmap();
-    g_mappingStates[stagingSlot].store(BufferMapState::Unmapped, std::memory_order_release);
+    unmap_staging_buffer(stagingSlot);
     auto encoder = std::move(packet.encoder);
     const auto stats = packet.stats;
     auto afterSubmitCallbacks = std::move(packet.afterSubmitCallbacks);
@@ -814,17 +847,23 @@ void end_frame(EndFrameCallback callback) {
     const InterpolationReplay replay{
         .slots = interpolationSlots,
         .encode =
-            [&packet, &stagingCopied](wgpu::CommandEncoder& cmd, uint32_t slot) {
-              if (!stagingCopied) {
+            [&packet, &stagingCopied, interpolationSlots](wgpu::CommandEncoder& cmd, uint32_t slot) {
+              const bool first = !stagingCopied;
+              if (first) {
                 detail::encode_full_staging_copy(cmd, packet);
                 stagingCopied = true;
               }
+              const float weight = static_cast<float>(slot + 1) / static_cast<float>(interpolationSlots + 1);
+              temporal::begin_replay(weight);
+              gx::g_drawsWithoutCopiesAreStill = !first;
               gx::g_interpolationEncodeSlot = static_cast<int>(slot);
               for (const auto& op : packet.ops) {
-                detail::encode_replay_op(cmd, packet, op);
+                detail::encode_replay_op(cmd, packet, op, weight);
               }
               gx::g_interpolationEncodeSlot = -1;
+              temporal::finish_replay(cmd, packet);
             },
+        .frame = &packet,
     };
     g_resources.stats.drawCallCount = stats.drawCallCount;
     g_resources.stats.mergedDrawCallCount = stats.mergedDrawCallCount;

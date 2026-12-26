@@ -11,6 +11,7 @@
 #include "gfx/readback/gpu.hpp"
 #include "gfx/recording.hpp"
 #include "gfx/tex_copy_conv.hpp"
+#include "gfx/temporal.hpp"
 #include "gfx/tex_palette_conv.hpp"
 #include "gfx/texture.hpp"
 #include "gfx/texture_replacement.hpp"
@@ -151,10 +152,18 @@ FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType, HashTy
                                                                 HashType) noexcept {
   return {};
 }
-std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(
-    const FrameInterpolationDrawIdentity&, const Mat4x4<float>&, uint16_t,
-    const InterpolatedUniformLayout&) noexcept { return {}; }
-void extend_interpolation_draw(uint16_t) noexcept {}
+std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(const FrameInterpolationDrawIdentity&,
+                                                                        const Mat4x4<float>&, uint16_t,
+                                                                        const InterpolatedUniformLayout&,
+                                                                        uint32_t) noexcept {
+  return {};
+}
+void extend_interpolation_draw(uint16_t, uint32_t) noexcept {}
+// As if the rows of every draw were at word 48 of the storage buffer.
+std::optional<uint32_t> stage_motion_rows(bool) noexcept { return 48; }
+DrawPlacement draw_placement() noexcept {
+  return {.guestOrigin = {g_gxState.logicalViewport.left, g_gxState.logicalViewport.top}, .scale = {1.f, 1.f}};
+}
 } // namespace aurora::gx
 
 // --- Shader/pipeline stubs ---
@@ -166,7 +175,11 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept { return {}; }
 ShaderInfo build_shader_info(const ShaderConfig& config) noexcept { return {}; }
 gfx::Range build_uniform(const ShaderInfo& info) noexcept { return {.size = 1}; }
-gfx::Range build_uniform(const ShaderInfo& info, ByteBuffer& scratch) noexcept { return {.size = 1}; }
+gfx::Range build_uniform(const ShaderInfo& info, ByteBuffer& scratch) noexcept {
+  scratch.clear();
+  scratch.append_zeroes(4096);
+  return {.size = 1};
+}
 void resolve_sampled_textures(const ShaderInfo& info) noexcept {}
 } // namespace aurora::gx
 
@@ -198,6 +211,22 @@ Range push_indices(const uint8_t* data, size_t length, size_t alignment) {
   return testing::mergeDraws ? push_test_data(testing::mergedIndices, data, length) : Range{};
 }
 
+std::pair<std::span<uint8_t>, Range> map_storage(size_t length) {
+  auto& data = testing::storageData;
+  const Range range{static_cast<uint32_t>(data.size()), static_cast<uint32_t>(length)};
+  data.resize(data.size() + length);
+  return {std::span{data}.subspan(range.offset), range};
+}
+
+// DLSS: the target a test pretends to draw into, and the layer the last draw went to.
+MotionTarget g_testMotionTarget = MotionTarget::None;
+DrawLayer g_testDrawLayer = DrawLayer::Unknown;
+MotionTarget motion_target() noexcept { return g_testMotionTarget; }
+void select_draw_layer(DrawLayer layer, bool, const ClipRect&) noexcept { g_testDrawLayer = layer; }
+void select_copy_layer(const ClipRect&) noexcept {}
+void join_layers() noexcept {}
+Vec2<float> get_efb_scale(Vec2<uint32_t>) noexcept { return {1.f, 1.f}; }
+
 Vec2<uint32_t> get_render_target_size() noexcept { return {640, 480}; }
 void set_viewport(const Viewport& viewport) noexcept {}
 void set_scissor(uint32_t x, uint32_t y, uint32_t w, uint32_t h) noexcept {}
@@ -218,6 +247,13 @@ RenderTargetLayout get_render_target_layout() noexcept {
   return layout;
 }
 } // namespace aurora::gfx
+
+// --- DLSS state ---
+namespace aurora::gfx::temporal::detail {
+State g_state;
+float g_sceneDepthStart = 2.f;
+float g_unitsPerMeter = 100.f;
+} // namespace aurora::gfx::temporal::detail
 
 // --- Pipeline/draw command stubs ---
 namespace aurora::gfx {
