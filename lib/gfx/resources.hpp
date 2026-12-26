@@ -9,7 +9,6 @@ inline constexpr uint64_t VertexBufferSize = 5242880;   // 5 MiB
 inline constexpr uint64_t IndexBufferSize = 2097152;    // 2 MiB
 inline constexpr uint64_t StorageBufferSize = 8388608;  // 8 MiB
 inline constexpr uint64_t DeviceStorageSize = 3 * StorageBufferSize;
-inline constexpr uint64_t TextureUploadSize = 25165824; // 24 MiB
 
 namespace detail {
 constexpr uint32_t next_storage_base(uint32_t base, uint32_t staged, uint32_t alignment) noexcept {

@@ -7,25 +7,12 @@
 #include "types.hpp"
 
 namespace aurora::gfx {
-struct TextureUpload {
-  wgpu::TexelCopyBufferLayout layout;
-  wgpu::TexelCopyTextureInfo tex;
-  wgpu::Extent3D size;
-  wgpu::Buffer buffer;
-
-  TextureUpload(wgpu::TexelCopyBufferLayout layout, wgpu::TexelCopyTextureInfo tex, wgpu::Extent3D size) noexcept
-  : layout(layout), tex(std::move(tex)), size(size) {}
-  TextureUpload(wgpu::TexelCopyBufferLayout layout, wgpu::TexelCopyTextureInfo tex, wgpu::Extent3D size,
-                wgpu::Buffer buffer) noexcept
-  : layout(layout), tex(std::move(tex)), size(size), buffer(std::move(buffer)) {}
-};
-void queue_texture_upload(TextureUpload upload);
 void queue_texture_upload_data(const uint8_t* data, uint32_t bytesPerRow, uint32_t rowsPerImage,
                                wgpu::TexelCopyTextureInfo tex, wgpu::Extent3D size);
-// Upload staging for callers that write texels in place: `rowsPerImage` rows at the copy pitch
-// AURORA_ALIGN(bytesPerRow, 256), with `range.offset` for the upload layout. Returns nullptr when the staging is
-// full. Queue the upload with queue_texture_upload once every row is written.
-uint8_t* map_texture_upload(uint32_t bytesPerRow, uint32_t rowsPerImage, Range& range);
+// Queues an upload whose texels the caller writes in place right away: `rowsPerImage` rows at the copy pitch
+// AURORA_ALIGN(bytesPerRow, 256).
+uint8_t* map_texture_upload(uint32_t bytesPerRow, uint32_t rowsPerImage, wgpu::TexelCopyTextureInfo tex,
+                            wgpu::Extent3D size);
 
 struct TextureFormatInfo {
   uint8_t blockWidth;
