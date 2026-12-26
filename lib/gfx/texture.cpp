@@ -113,18 +113,8 @@ static bool upload_i8_direct(const TextureRef& ref, ArrayRef<uint8_t> data) noex
   }
   const bool rgba = ref.format == wgpu::TextureFormat::RGBA8Unorm;
   const uint32_t bytesPerRow = ref.size.width * (rgba ? 4 : 1);
-  Range range;
-  uint8_t* dst = map_texture_upload(bytesPerRow, ref.size.height, range);
-  if (dst == nullptr) {
-    return false;
-  }
+  uint8_t* dst = map_texture_upload(bytesPerRow, ref.size.height, {.texture = ref.texture}, ref.size);
   decode_i8_level(rgba, ref.size.width, ref.size.height, data.data(), dst, AURORA_ALIGN(bytesPerRow, 256));
-  const wgpu::TexelCopyBufferLayout layout{
-      .offset = range.offset,
-      .bytesPerRow = bytesPerRow,
-      .rowsPerImage = ref.size.height,
-  };
-  queue_texture_upload(TextureUpload{layout, wgpu::TexelCopyTextureInfo{.texture = ref.texture}, ref.size});
   return true;
 }
 
