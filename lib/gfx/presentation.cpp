@@ -1,5 +1,6 @@
 #include "presentation.hpp"
 
+#include "picture_budget.hpp"
 #include "picture_clock.hpp"
 #include "render_worker.hpp"
 #include "resources.hpp"
@@ -459,53 +460,29 @@ private:
 LongestLately g_preparation{2'000'000};
 LongestLately g_pictureWork{2'000'000};
 
-// Fewer pictures while the graphics card or the processor cannot keep up: only every second time of the display, or
-// every third. After a while more are tried again, less often each time that was in vain. Render worker, except for the
-// result.
-class PictureBudget {
-public:
-  void note(bool inTime) noexcept {
-    m_late += inTime ? 0 : 1;
-    if (++m_pictures < Window) {
-      return;
-    }
-    const bool overloaded = m_late * 100 > Window * MostLatePercent;
-    m_pictures = 0;
-    m_late = 0;
-    ++m_windows;
-    const uint32_t stride = m_stride.load(std::memory_order_relaxed);
-    if (overloaded) {
-      m_patience = m_trying ? std::min(m_patience * 2, LongestPatience) : FirstPatience;
-      m_trying = false;
-      m_windows = 0;
-      m_stride.store(std::min(stride + 1, LargestStride), std::memory_order_relaxed);
-    } else if (m_windows >= m_patience) {
-      // It holds. With fewer pictures than wanted, one step back.
-      m_windows = 0;
-      m_trying = stride > 1;
-      if (m_trying) {
-        m_stride.store(stride - 1, std::memory_order_relaxed);
-      } else {
-        m_patience = FirstPatience;
-      }
-    }
-  }
-  [[nodiscard]] uint32_t stride() const noexcept { return m_stride.load(std::memory_order_relaxed); }
-
-private:
-  static constexpr uint32_t Window = 120;
-  static constexpr uint32_t MostLatePercent = 20;
-  static constexpr uint32_t LargestStride = 4;
-  static constexpr uint32_t FirstPatience = 5;
-  static constexpr uint32_t LongestPatience = 80;
-  uint32_t m_pictures = 0;
-  uint32_t m_late = 0;
-  uint32_t m_windows = 0;
-  uint32_t m_patience = FirstPatience;
-  bool m_trying = false;
-  std::atomic_uint32_t m_stride = 1;
-};
 PictureBudget g_pictureBudget;
+
+// How long the game really takes for a step, which is longer than from one retrace to the next at 30 FPS.
+StepPace g_stepPace;
+std::atomic_uint64_t g_stepNanos = 0;
+
+uint64_t step_nanos() noexcept {
+  const uint64_t step = g_stepNanos.load(std::memory_order_relaxed);
+  return step != 0 ? step : g_nativeIntervalNanos.load(std::memory_order_relaxed);
+}
+
+// The most times of the display from one picture to the next with which there are still more pictures than steps, or 0.
+std::atomic_uint32_t g_longestStride = 0;
+
+// A new setting is asked for on another thread than the one that reports.
+std::atomic_bool g_resetPictureBudget = false;
+
+void note_picture(bool inTime) noexcept {
+  if (g_resetPictureBudget.exchange(false, std::memory_order_relaxed)) {
+    g_pictureBudget.reset();
+  }
+  g_pictureBudget.note(inTime, g_longestStride.load(std::memory_order_relaxed));
+}
 
 // The last pictures given to the graphics card. Render worker, except for when it was done with them.
 struct SubmittedPicture {
@@ -528,7 +505,7 @@ void collect_finished_pictures() noexcept {
       return;
     }
     g_pictureWork.note(done - std::min(std::max(picture.submitNanos, g_lastDoneNanos), done));
-    g_pictureBudget.note(done <= picture.latestNanos);
+    note_picture(done <= picture.latestNanos);
     g_lastDoneNanos = done;
     ++g_finishedCount;
   }
@@ -558,7 +535,7 @@ uint64_t wanted_spacing(uint64_t stepNanos) noexcept {
   return refresh;
 }
 
-// At the display's own rate the frames can be shown as they are.
+// At the game's own rate the frames can be shown as they are.
 bool is_frame_rate(uint64_t spacingNanos, uint64_t stepNanos) noexcept {
   const uint64_t difference = spacingNanos > stepNanos ? spacingNanos - stepNanos : stepNanos - spacingNanos;
   return difference * 100 < stepNanos * 2;
@@ -573,7 +550,9 @@ PictureTimes picture_times(uint64_t spacingNanos) noexcept {
   if (refresh != 0 && spacing < refresh + refresh / 50 && presentMode != wgpu::PresentMode::Immediate) {
     spacing = refresh;
   }
-  spacing *= g_pictureBudget.stride();
+  const auto longest = static_cast<uint32_t>(step_nanos() * 98 / 100 / spacing);
+  g_longestStride.store(longest, std::memory_order_relaxed);
+  spacing *= std::clamp(g_pictureBudget.stride(), 1u, std::max(longest, 1u));
   if (presentMode != wgpu::PresentMode::Immediate) {
     if (const auto vblanks = g_producerVblanks.update()) {
       const uint64_t period = vblanks->periodNanos;
@@ -595,9 +574,9 @@ PictureTimes picture_times(uint64_t spacingNanos) noexcept {
 } // namespace
 
 bool blends_pictures() noexcept {
-  const uint64_t step = g_nativeIntervalNanos.load(std::memory_order_relaxed);
+  const uint64_t step = step_nanos();
   const uint64_t spacing = wanted_spacing(step);
-  if (spacing == 0 || temporal::state().generatedFrames != 0) {
+  if (spacing == 0 || temporal::state().generatedFrames != 0 || g_pictureBudget.stride() == 0) {
     return false;
   }
   const uint64_t refresh = window::refresh_period_nanos();
@@ -606,7 +585,7 @@ bool blends_pictures() noexcept {
 }
 
 bool usually_several_pictures() noexcept {
-  const uint64_t step = g_nativeIntervalNanos.load(std::memory_order_relaxed);
+  const uint64_t step = step_nanos();
   const uint64_t spacing = std::max(wanted_spacing(step), window::refresh_period_nanos()) * g_pictureBudget.stride();
   return blends_pictures() && spacing * 3 < step * 2;
 }
@@ -614,8 +593,16 @@ bool usually_several_pictures() noexcept {
 bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures) {
   pictures.clear();
   const auto schedule = present_schedule();
-  if (schedule.baseNanos == 0 || schedule.intervalNanos == 0 || !blends_pictures()) {
-    // Black screens and the start have no rhythm.
+  const bool rhythm = schedule.baseNanos != 0 && schedule.intervalNanos != 0;
+  if (rhythm) {
+    g_stepNanos.store(static_cast<uint64_t>(g_stepPace.note(completeNanos, schedule.intervalNanos)),
+                      std::memory_order_relaxed);
+  } else {
+    // Black screens and the start have none.
+    g_stepPace.reset();
+    g_stepNanos.store(0, std::memory_order_relaxed);
+  }
+  if (!rhythm || !blends_pictures()) {
     g_pictureClock.reset();
     g_pictureDelay.store(0.0, std::memory_order_relaxed);
     return false;
@@ -638,7 +625,16 @@ bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures
 
 void report_preparation(uint64_t nanos) noexcept { g_preparation.note(nanos); }
 
-void report_skipped_picture() noexcept { g_pictureBudget.note(false); }
+void report_skipped_picture() noexcept { note_picture(false); }
+
+void report_plain_frame() noexcept {
+  if (g_resetPictureBudget.exchange(false, std::memory_order_relaxed)) {
+    g_pictureBudget.reset();
+  }
+  g_pictureBudget.note_plain_frame();
+}
+
+void reset_picture_budget() noexcept { g_resetPictureBudget.store(true, std::memory_order_relaxed); }
 
 uint32_t note_picture_submitted(uint64_t latestNanos) noexcept {
   collect_finished_pictures();
@@ -826,7 +822,10 @@ void aurora_set_guest_write_hooks(AuroraGuestWriteGenerationCallback generation,
   aurora::gfx::presentation::g_guestWriteNotify.store(notify, std::memory_order_release);
 }
 
-void aurora_set_frame_interpolation_fps(uint32_t targetFps) { aurora::gx::set_frame_interpolation_fps(targetFps); }
+void aurora_set_frame_interpolation_fps(uint32_t targetFps) {
+  aurora::gx::set_frame_interpolation_fps(targetFps);
+  aurora::gfx::presentation::reset_picture_budget();
+}
 
 uint32_t aurora_get_interpolated_picture_rate() {
   using namespace aurora::gfx::presentation;
@@ -835,7 +834,7 @@ uint32_t aurora_get_interpolated_picture_rate() {
     return 0;
   }
   const uint64_t refresh = aurora::window::refresh_period_nanos();
-  const uint64_t spacing = wanted_spacing(g_nativeIntervalNanos.load(std::memory_order_relaxed));
+  const uint64_t spacing = wanted_spacing(step_nanos());
   const uint64_t shown = std::max(spacing, refresh) * g_pictureBudget.stride();
   return static_cast<uint32_t>((Second + shown / 2) / shown);
 }

@@ -515,7 +515,9 @@ ProcessResult process(const u8* data, u32 size) noexcept {
         Log.debug("Unimplemented indexed XF load (opcode 0x{:02X}, dstAddr=%04x)", opcode, dstAddr);
 #endif
       } else if (opcode == CP_CMD_LOAD_INDX_A && len == 12 && dstAddr % 12 == 0 && dstAddr / 12 < MaxPnMtx) {
-        g_gxState.pnMtxSources[dstAddr / 12] = {.address = reinterpret_cast<uintptr_t>(srcData)};
+        g_gxState.pnMtxSources[dstAddr / 12] = {.address = g_gxState.pnMtxArrayObject != 0
+                                                               ? object_matrix(g_gxState.pnMtxArrayObject, srcArrayIdx)
+                                                               : reinterpret_cast<uintptr_t>(srcData)};
       }
       break;
     }
@@ -1019,6 +1021,8 @@ void handle_aurora(ByteReader& reader) noexcept {
     const u64 address = reader.read<u64>();
     CHECK(slot < MaxPnMtx, "invalid position matrix slot {}", slot);
     g_gxState.pnMtxSources[slot] = {.address = address};
+  } else if (subCmd == GX_AURORA_MTX_ARRAY_OBJECT) {
+    g_gxState.pnMtxArrayObject = reader.read<u64>();
   } else if (subCmd == GX_AURORA_VERTEX_OWNER) {
     g_gxState.vertexOwner = reader.read<u64>();
   } else if (subCmd >= GX_AURORA_LOAD_ARRAYBASE && subCmd <= (GX_AURORA_LOAD_ARRAYBASE | 0x0f)) {

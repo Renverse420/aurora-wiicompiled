@@ -829,8 +829,14 @@ void end_frame(EndFrameCallback callback) {
     weights.push_back(picture.weight);
   }
   // Blended blocks are written into the mapped staging buffer, so this precedes the unmap.
-  gx::finalize_frame_interpolation(weights, frame.uniforms, g_resources.limits.minUniformBufferOffsetAlignment,
-                                   frame.blendedBlocks, frame.verts, frame.blendedVertices);
+  const bool moves =
+      gx::finalize_frame_interpolation(weights, frame.uniforms, g_resources.limits.minUniformBufferOffsetAlignment,
+                                       frame.blendedBlocks, frame.verts, frame.blendedVertices);
+  if (!moves && frame.pictures.size() > 1) {
+    // They would all be the same, as in a menu: the frame is shown once, when the first of them would be.
+    frame.pictures.resize(1);
+    frame.pictures.front().weight = 1.f;
+  }
   if (temporal::active()) {
     gx::describe_scene_motion(frame.temporalFrame);
   }

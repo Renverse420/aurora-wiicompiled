@@ -145,7 +145,7 @@ typedef struct {
   float pictureWorkMs;
   // How often the playback had to wait for the game, since the start.
   uint64_t stalls;
-  // Only every so manieth picture is made, because the computer cannot keep up with more. Usually 1.
+  // Only every so manieth picture is made, because the computer cannot keep up with more. Usually 1, and 0 if none are.
   uint32_t stride;
 } AuroraPictureTiming;
 void aurora_get_picture_timing(AuroraPictureTiming* timing);

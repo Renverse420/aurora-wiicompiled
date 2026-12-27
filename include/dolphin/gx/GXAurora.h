@@ -117,6 +117,12 @@ extern "C" {
 #define GX_AURORA_VERTEX_OWNER 0x0045
 
 /**
+ * Says which object the matrices in the GX_POS_MTX_ARRAY belong to. Must be followed by a u64 object, 0 for unknown. See
+ * GXSetPosMtxArrayObject.
+ */
+#define GX_AURORA_MTX_ARRAY_OBJECT 0x0046
+
+/**
  * Asynchronous readback of EFB points.
  *
  * Command format:
@@ -237,6 +243,17 @@ void GXSetProjectionFull(const void* mtx);
  * interpolation knows by it which of many alike a draw was in the previous frame. Does nothing without interpolation.
  */
 void GXSetPosMtxSource(u32 id, const void* source);
+
+/**
+ * The same with certainty: the matrix is number `index` of an object, which keeps this name for as long as it exists.
+ */
+void GXSetPosMtxObject(u32 id, u64 object, u32 index);
+
+/**
+ * After GXSetArray(GX_POS_MTX_ARRAY, ..): the object that the matrices belong to which are loaded from the array by their
+ * index, or 0. Holds until the next call.
+ */
+void GXSetPosMtxArrayObject(u64 object);
 
 /**
  * Before GXBegin(GX_QUADS, .., 4): the guest has calculated the four corners itself, for an object that `key` tells from

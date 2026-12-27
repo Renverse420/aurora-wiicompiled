@@ -116,8 +116,9 @@ void begin_frame_interpolation(bool blending) noexcept;
 // Once the frame is recorded. `weights` are the moments its pictures show, 0 the previous frame and 1 this one, in
 // order. Appends the blocks of all but the last to `uniforms`, the frame's staging, and puts their places into
 // `blockCopies`: those of the first picture, then those of the next. The last picture is the frame itself: its own blocks
-// are changed, unless it shows the frame's end. The same goes for the vertices of quads that belong to objects.
-void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& uniforms, size_t alignment,
+// are changed, unless it shows the frame's end. The same goes for the vertices of quads that belong to objects. Returns
+// false if all these pictures are the same.
+bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& uniforms, size_t alignment,
                                   std::vector<uint32_t>& blockCopies, ByteBuffer& vertices,
                                   std::vector<uint32_t>& vertexCopies) noexcept;
 // Without pictures in between.

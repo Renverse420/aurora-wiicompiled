@@ -1191,26 +1191,64 @@ bool continues(const FrameTransformEntry& previous, const FrameTransformEntry& c
   return dx * dx + dy * dy + dz * dz <= kMaximumFlatTranslation * kMaximumFlatTranslation;
 }
 
-// A draw whose matrix has a known place in memory.
+// Whether a matrix has a name (object_matrix), and not just a place in memory.
+bool has_name(uint64_t source) noexcept { return (source & ObjectMatrix) != 0; }
+
+// Whether two draws belong to known objects that are not the same.
+bool different_objects(const FrameTransformEntry& previous, const FrameTransformEntry& current) noexcept {
+  return has_name(previous.source) && has_name(current.source) && previous.source != current.source;
+}
+
+// A draw whose matrix has a name or a known place in memory.
 struct PlacedDraw {
   HashType group = 0;
   uint64_t source = 0;
   size_t draw = 0;
-};
 
-// Lists the draws without a partner whose matrix has a known place, in the order of their group and that place.
+  auto operator<=>(const PlacedDraw&) const = default;
+};
+enum class Sources : uint8_t { Names, Places, Any };
+
+// Lists such draws without a partner, in the order of their group and that name or place.
 template <typename GroupOf>
 void list_placed_draws(const std::vector<FrameTransformEntry>& entries, const std::vector<uint8_t>& matched, bool flat,
-                       const GroupOf& groupOf, std::vector<PlacedDraw>& placed) {
+                       Sources sources, const GroupOf& groupOf, std::vector<PlacedDraw>& placed) {
   placed.clear();
   for (size_t i = 0; i < entries.size(); ++i) {
-    if (entries[i].source != 0 && entries[i].flat == flat && matched[i] == 0) {
-      placed.push_back({.group = groupOf(entries[i]), .source = entries[i].source, .draw = i});
+    const auto& entry = entries[i];
+    if (entry.source != 0 && entry.flat == flat && matched[i] == 0 &&
+        (sources == Sources::Any || has_name(entry.source) == (sources == Sources::Names))) {
+      placed.push_back({.group = groupOf(entry), .source = entry.source, .draw = i});
     }
   }
-  std::ranges::sort(placed, [](const PlacedDraw& a, const PlacedDraw& b) {
-    return a.group != b.group ? a.group < b.group : a.source < b.source;
-  });
+  std::ranges::sort(placed);
+}
+
+// Pairs the draws of the scene whose matrices have the same name, and that look alike as far as `groupOf` tells. An
+// object that is drawn several times is so in the same order. One that was put elsewhere has no past.
+template <typename GroupOf, typename Accept, typename Reject>
+void pair_objects(const std::vector<uint8_t>& currentMatched, const std::vector<uint8_t>& previousMatched,
+                  const GroupOf& groupOf, const Accept& accept, const Reject& reject) {
+  static std::vector<PlacedDraw> current;
+  static std::vector<PlacedDraw> previous;
+  list_placed_draws(s_currentFrameTransforms, currentMatched, false, Sources::Names, groupOf, current);
+  list_placed_draws(s_previousFrameTransforms, previousMatched, false, Sources::Names, groupOf, previous);
+  const auto key = [](const PlacedDraw& draw) { return std::pair{draw.group, draw.source}; };
+  for (size_t c = 0, p = 0; c < current.size() && p < previous.size();) {
+    if (key(current[c]) < key(previous[p])) {
+      ++c;
+    } else if (key(previous[p]) < key(current[c])) {
+      ++p;
+    } else {
+      if (continues(s_previousFrameTransforms[previous[p].draw], s_currentFrameTransforms[current[c].draw])) {
+        accept(previous[p].draw, current[c].draw);
+      } else {
+        reject(previous[p].draw, current[c].draw);
+      }
+      ++c;
+      ++p;
+    }
+  }
 }
 
 // Pairs the 2D draws. A pane of a layout has its matrix in the same place for as long as it exists, whatever it shows.
@@ -1222,8 +1260,8 @@ void pair_panes(const std::vector<uint8_t>& currentMatched, const std::vector<ui
   const auto number = [](const FrameTransformEntry& entry) {
     return combine_identity(xxh3_hash(entry.sourceDraw), entry.transform.viewportIdentity);
   };
-  list_placed_draws(s_currentFrameTransforms, currentMatched, true, number, current);
-  list_placed_draws(s_previousFrameTransforms, previousMatched, true, number, previous);
+  list_placed_draws(s_currentFrameTransforms, currentMatched, true, Sources::Any, number, current);
+  list_placed_draws(s_previousFrameTransforms, previousMatched, true, Sources::Any, number, previous);
   const auto same = [](const PlacedDraw& a, const PlacedDraw& b) { return a.group == b.group && a.source == b.source; };
   const auto before = [](const PlacedDraw& a, const PlacedDraw& b) {
     return a.group != b.group ? a.group < b.group : a.source < b.source;
@@ -1248,9 +1286,9 @@ void pair_panes(const std::vector<uint8_t>& currentMatched, const std::vector<ui
   }
 }
 
-// Pairs draws that look alike, each in the order of its matrix's place, with the one whose matrix was closest by. A
-// model has a place for its matrices per screen and another one, and takes the next of them in every frame; those of
-// another model are farther away than its own.
+// Pairs draws that look alike, each in the order of its matrix's place, with the one whose matrix was closest by: what
+// has several places for its matrices and changes between them has these next to each other. If two are as close, that
+// does not tell which one it was.
 template <typename Accept>
 void pair_nearest_places(std::span<const PlacedDraw> current, std::span<const PlacedDraw> previous,
                          const Accept& accept) {
@@ -1284,16 +1322,16 @@ void pair_nearest_places(std::span<const PlacedDraw> current, std::span<const Pl
 
 // How the camera of a view moved since the previous frame, as the scenery tells.
 struct ViewCamera {
+  // Two cameras may share a viewport, as in the award ceremony. Their projections are not the same.
   HashType viewport = 0;
+  Mat4x4<float> projection{};
+  // Among the cameras of its viewport.
+  uint32_t number = 0;
   CameraMotionVote vote;
   // From the new view to the one before. Empty without scenery.
   std::optional<Affine> toPrevious;
-  // The projections used in this view, each with a draw of the previous frame that had its predecessor.
-  struct Lens {
-    Mat4x4<float> projection{};
-    size_t previousEntry = kNoPreparedPair;
-  };
-  std::vector<Lens> lenses;
+  // A draw of the previous frame that this camera saw.
+  size_t previousEntry = kNoPreparedPair;
   // How far the camera went.
   double step = 0.0;
   // The camera was put elsewhere, and nothing between here and there was ever to be seen.
@@ -1302,9 +1340,25 @@ struct ViewCamera {
 std::vector<ViewCamera> s_cameras;
 std::vector<ViewCamera> s_previousCameras;
 
-const ViewCamera* camera_of(const std::vector<ViewCamera>& cameras, HashType viewport) noexcept {
-  const auto camera = std::ranges::find(cameras, viewport, &ViewCamera::viewport);
-  return camera != cameras.end() ? &*camera : nullptr;
+bool same_projection(const Mat4x4<float>& a, const Mat4x4<float>& b) noexcept {
+  return std::memcmp(&a, &b, sizeof(a)) == 0;
+}
+
+// The camera that a draw was seen by. Its own if the scenery tells how that one moved, or else another one of the view.
+const ViewCamera* camera_of(const FrameTransformSnapshot& transform) noexcept {
+  const ViewCamera* found = nullptr;
+  for (const auto& camera : s_cameras) {
+    if (camera.viewport != transform.viewportIdentity) {
+      continue;
+    }
+    if (camera.toPrevious && same_projection(camera.projection, transform.projection)) {
+      return &camera;
+    }
+    if (found == nullptr || (camera.toPrevious && !found->toPrevious)) {
+      found = &camera;
+    }
+  }
+  return found;
 }
 
 void find_cameras(const std::vector<size_t>& partners) {
@@ -1320,16 +1374,16 @@ void find_cameras(const std::vector<size_t>& partners) {
     }
     const auto& current = entry.transform;
     const auto& previous = s_previousFrameTransforms[partners[i]].transform;
-    auto camera = std::ranges::find(s_cameras, current.viewportIdentity, &ViewCamera::viewport);
+    auto camera = std::ranges::find_if(s_cameras, [&current](const ViewCamera& known) {
+      return known.viewport == current.viewportIdentity && same_projection(known.projection, current.projection);
+    });
     if (camera == s_cameras.end()) {
-      s_cameras.push_back({.viewport = current.viewportIdentity});
+      const auto number = std::ranges::count(s_cameras, current.viewportIdentity, &ViewCamera::viewport);
+      s_cameras.push_back({.viewport = current.viewportIdentity,
+                           .projection = current.projection,
+                           .number = static_cast<uint32_t>(number),
+                           .previousEntry = partners[i]});
       camera = s_cameras.end() - 1;
-    }
-    const auto same = [&current](const ViewCamera::Lens& lens) {
-      return std::memcmp(&lens.projection, &current.projection, sizeof(lens.projection)) == 0;
-    };
-    if (std::ranges::none_of(camera->lenses, same)) {
-      camera->lenses.push_back({.projection = current.projection, .previousEntry = partners[i]});
     }
     if (entry.solid && !current.indexedMatrices && !previous.indexedMatrices) {
       camera->vote.add(previous.position, current.position, entry.vertices);
@@ -1342,10 +1396,13 @@ void find_cameras(const std::vector<size_t>& partners) {
     }
     const auto& rows = camera.toPrevious->rows;
     camera.step = std::hypot(rows[0][3], rows[1][3], rows[2][3]);
-    const auto* before = camera_of(s_previousCameras, camera.viewport);
-    const double largest = before != nullptr && before->toPrevious ? before->step * LargestGrowth + LargestStart
-                                                                   : kMaximumTranslationPerFrame;
-    camera.cut = camera.step > largest || looks_elsewhere(camera.lenses.front().projection, *camera.toPrevious);
+    const auto before = std::ranges::find_if(s_previousCameras, [&camera](const ViewCamera& known) {
+      return known.viewport == camera.viewport && known.number == camera.number;
+    });
+    const double largest = before != s_previousCameras.end() && before->toPrevious
+                               ? before->step * LargestGrowth + LargestStart
+                               : kMaximumTranslationPerFrame;
+    camera.cut = camera.step > largest || looks_elsewhere(camera.projection, *camera.toPrevious);
     if (camera.cut) {
       s_diagCuts.fetch_add(1, std::memory_order_relaxed);
     }
@@ -1624,8 +1681,9 @@ bool turned(const FrameTransformSnapshot& current, const PreparedTransformInterp
              : pairs[prepared.nonIndexedPairOffset].turned;
 }
 
-// `origins` has where each quad was in the previous frame, or where it is if it does not move.
-void write_blended_blocks(std::span<const float> weights, size_t extraPictures, bool changesFrame,
+// `origins` has where each quad was in the previous frame, or where it is if it does not move. Returns whether anything
+// differs from the previous frame.
+bool write_blended_blocks(std::span<const float> weights, size_t extraPictures, bool changesFrame,
                           const std::vector<size_t>& partners,
                           const std::vector<PreparedTransformInterpolation>& preparedTransforms,
                           const std::vector<PreparedAffinePair>& preparedPairs, const std::vector<Corners>& origins,
@@ -1830,6 +1888,7 @@ void write_blended_blocks(std::span<const float> weights, size_t extraPictures, 
   } else {
     InterpolationWorkerPool::instance().run(movingDraws.size(), blend);
   }
+  return !movingDraws.empty();
 }
 } // namespace
 
@@ -1874,7 +1933,7 @@ void finalize_frame_interpolation() noexcept {
   finalize_frame_interpolation({}, uniforms, 1, blockCopies, vertices, vertexCopies);
 }
 
-void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& uniforms, size_t alignment,
+bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& uniforms, size_t alignment,
                                   std::vector<uint32_t>& blockCopies, ByteBuffer& vertices,
                                   std::vector<uint32_t>& vertexCopies) noexcept {
   s_views.clear();
@@ -1885,6 +1944,7 @@ void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
   const size_t extraPictures = weights.empty() ? 0 : weights.size() - 1;
   const bool changesFrame = !weights.empty() && weights.back() < EndWeight;
   const bool blending = s_blending && (extraPictures != 0 || changesFrame);
+  bool moves = false;
   // Below this bound a direct all-pairs build is cheaper than setting up the
   // spatial grid; the produced edge set is identical either way.
   constexpr size_t kAllPairsEdgeLimit = 1024;
@@ -1970,6 +2030,10 @@ void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
       // A unique draw has no identity ambiguity. Keep the conservative
       // interpolation fallback for malformed/non-finite matrices.
       if (groupPreviousIndices.size() == 1 && groupCurrentIndices.size() == 1) {
+        if (different_objects(s_previousFrameTransforms[groupPreviousIndices.front()],
+                              s_currentFrameTransforms[groupCurrentIndices.front()])) {
+          continue;
+        }
         currentToPrevious[groupCurrentIndices.front()] = groupPreviousIndices.front();
         previousMatched[groupPreviousIndices.front()] = 1;
         currentMatched[groupCurrentIndices.front()] = 1;
@@ -1985,8 +2049,9 @@ void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
             !within_raw_motion_gate(previousEntry.transform.position, currentSnapshot.position)) {
           return;
         }
-        if (s_currentFrameTransforms[currentIndex].flat &&
-            !continues(previousEntry, s_currentFrameTransforms[currentIndex])) {
+        if (different_objects(previousEntry, s_currentFrameTransforms[currentIndex]) ||
+            (s_currentFrameTransforms[currentIndex].flat &&
+             !continues(previousEntry, s_currentFrameTransforms[currentIndex]))) {
           return;
         }
         const float distance = snapshot_match_distance_squared(previousEntry, currentSnapshot);
@@ -2013,6 +2078,9 @@ void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
           // instance; leave over-gate pairs unmatched so they snap instead of sweeping.
           const auto& previousEntry = s_previousFrameTransforms[groupPreviousIndices[i]];
           const auto& currentEntry = s_currentFrameTransforms[groupCurrentIndices[i]];
+          if (different_objects(previousEntry, currentEntry)) {
+            continue;
+          }
           if (!previousEntry.transform.indexedMatrices &&
               !currentEntry.transform.indexedMatrices &&
               !within_raw_motion_gate(previousEntry.transform.position, currentEntry.transform.position)) {
@@ -2184,11 +2252,19 @@ void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
     currentMatched[currentIndex] = 1;
     ++placedDraws;
   };
+  const auto reject = [&](size_t previousIndex, size_t currentIndex) {
+    previousMatched[previousIndex] = 1;
+    currentMatched[currentIndex] = 1;
+  };
   static std::vector<PlacedDraw> currentPlaced;
   static std::vector<PlacedDraw> previousPlaced;
-  // First what the place of its matrix tells for certain. A draw that has no look-alike needs no telling.
+  // First what the names of the matrices tell, or their places in memory. A draw that has no look-alike needs no telling
+  // by its place.
+  const auto look = [](const FrameTransformEntry& entry) { return entry.identity.combined; };
+  const auto shape = [](const FrameTransformEntry& entry) { return entry.identity.shape; };
   if (s_blending) {
     pair_panes(currentMatched, previousMatched, accept);
+    pair_objects(currentMatched, previousMatched, look, accept, reject);
   }
   for (const auto& [signature, currentIndices] : s_currentTransformIndices) {
     if (!s_blending || currentIndices.empty()) {
@@ -2203,7 +2279,7 @@ void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
                          const std::vector<uint8_t>& matched, std::vector<PlacedDraw>& placed) {
       placed.clear();
       for (const size_t index : indices) {
-        if (entries[index].source != 0 && matched[index] == 0) {
+        if (entries[index].source != 0 && !has_name(entries[index].source) && matched[index] == 0) {
           placed.push_back({.source = entries[index].source, .draw = index});
         }
       }
@@ -2215,10 +2291,10 @@ void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
   }
   matchGroups(s_currentTransformIndices, s_previousTransformIndices, false);
   if (s_blending) {
-    // An object that changes its material (a star, a fade, another level of detail) is still the same.
-    const auto shape = [](const FrameTransformEntry& entry) { return entry.identity.shape; };
-    list_placed_draws(s_currentFrameTransforms, currentMatched, false, shape, currentPlaced);
-    list_placed_draws(s_previousFrameTransforms, previousMatched, false, shape, previousPlaced);
+    // An object that changes its material (a star, a fade) is still the same.
+    pair_objects(currentMatched, previousMatched, shape, accept, reject);
+    list_placed_draws(s_currentFrameTransforms, currentMatched, false, Sources::Places, shape, currentPlaced);
+    list_placed_draws(s_previousFrameTransforms, previousMatched, false, Sources::Places, shape, previousPlaced);
     for (size_t c = 0, p = 0; c < currentPlaced.size() && p < previousPlaced.size();) {
       const HashType group = std::max(currentPlaced[c].group, previousPlaced[p].group);
       const auto run = [group](const std::vector<PlacedDraw>& placed, size_t& at) {
@@ -2234,6 +2310,26 @@ void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
       const auto currentRun = run(currentPlaced, c);
       const auto previousRun = run(previousPlaced, p);
       pair_nearest_places(currentRun, previousRun, accept);
+    }
+    // And so is one that changes its geometry, for another level of detail or an animation of its vertices. Any draw with
+    // its matrix knows where it was.
+    const auto view = [](const FrameTransformEntry& entry) { return entry.transform.viewportIdentity; };
+    static std::vector<uint8_t> none;
+    none.assign(s_previousFrameTransforms.size(), 0);
+    list_placed_draws(s_currentFrameTransforms, currentMatched, false, Sources::Names, view, currentPlaced);
+    list_placed_draws(s_previousFrameTransforms, none, false, Sources::Names, view, previousPlaced);
+    for (const auto& draw : currentPlaced) {
+      const auto place = [](const PlacedDraw& placed) { return std::pair{placed.group, placed.source}; };
+      for (const auto& known : std::ranges::equal_range(previousPlaced, place(draw), {}, place)) {
+        const auto& before = s_previousFrameTransforms[known.draw];
+        if (before.transform.indexedMatrices || !continues(before, s_currentFrameTransforms[draw.draw])) {
+          continue;
+        }
+        currentToPrevious[draw.draw] = known.draw;
+        currentMatched[draw.draw] = 1;
+        ++placedDraws;
+        break;
+      }
     }
   }
   matchGroups(s_currentStableTransformIndices, s_previousStableTransformIndices, true);
@@ -2459,7 +2555,7 @@ void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
         }
         continue;
       }
-      if (const auto* camera = camera_of(s_cameras, current.viewportIdentity); camera != nullptr && camera->cut) {
+      if (const auto* camera = camera_of(current); camera != nullptr && camera->cut) {
         continue;
       }
       if (entry.owned) {
@@ -2693,7 +2789,8 @@ void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
       size_t projectionEntry = kNoPreparedPair;
     };
     // What led something new at `place` there, from this view to the previous one.
-    const auto carried_from = [&](HashType viewport, const std::array<float, 3>& place) -> std::optional<Affine> {
+    const auto carried_from = [&](const FrameTransformSnapshot& transform,
+                                  const std::array<float, 3>& place) -> std::optional<Affine> {
       constexpr float Nearby = 250.0f;
       float shortest = Nearby * Nearby;
       const Carrier* nearest = nullptr;
@@ -2702,7 +2799,7 @@ void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
         const float dy = carrier.place[1] - place[1];
         const float dz = carrier.place[2] - place[2];
         const float distance = dx * dx + dy * dy + dz * dz;
-        if (carrier.viewport == viewport && distance < shortest) {
+        if (carrier.viewport == transform.viewportIdentity && distance < shortest) {
           shortest = distance;
           nearest = &carrier;
         }
@@ -2712,27 +2809,26 @@ void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
           return Affine::from(*nearest->previous).after(*inverse);
         }
       }
-      const auto* camera = camera_of(s_cameras, viewport);
+      const auto* camera = camera_of(transform);
       return camera != nullptr ? camera->toPrevious : std::nullopt;
     };
     static std::vector<Carried> carried;
     carried.clear();
     for (const size_t draw : strangers) {
       const auto& transform = s_currentFrameTransforms[draw].transform;
-      const auto* camera = camera_of(s_cameras, transform.viewportIdentity);
+      const auto* camera = camera_of(transform);
       if (camera == nullptr || (transform.indexedMatrices && transform.usedMatrixMask == 0)) {
         continue;
       }
       const auto place = place_of(transform.indexedMatrices
                                       ? transform.indexedMatrices->position[first_slot(transform.usedMatrixMask)]
                                       : transform.position);
-      if (const auto toPrevious = carried_from(transform.viewportIdentity, place)) {
-        const auto lens = std::ranges::find_if(camera->lenses, [&transform](const ViewCamera::Lens& known) {
-          return std::memcmp(&known.projection, &transform.projection, sizeof(known.projection)) == 0;
-        });
+      if (const auto toPrevious = carried_from(transform, place)) {
         carried.push_back({.draw = draw,
                            .toPrevious = *toPrevious,
-                           .projectionEntry = lens != camera->lenses.end() ? lens->previousEntry : kNoPreparedPair});
+                           .projectionEntry = same_projection(camera->projection, transform.projection)
+                                                  ? camera->previousEntry
+                                                  : kNoPreparedPair});
       }
     }
     // New particles appear with the frame that has them, all at once, so that a flame whose particles only last for a
@@ -2743,8 +2839,8 @@ void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
     uint32_t bornQuads = 0;
     for (size_t i = 0; blending && i < s_blocks.quads.size(); ++i) {
       const auto& quad = s_blocks.quads[i];
-      const HashType viewport = s_currentFrameTransforms[quad.draw].transform.viewportIdentity;
-      const auto* camera = camera_of(s_cameras, viewport);
+      const auto& transform = s_currentFrameTransforms[quad.draw].transform;
+      const auto* camera = camera_of(transform);
       auto& origin = origins.emplace_back(quad.corners);
       if (camera != nullptr && camera->cut) {
         continue;
@@ -2761,7 +2857,7 @@ void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
         }
       }
       ++bornQuads;
-      if (const auto toPrevious = carried_from(viewport, middle_of(quad.corners))) {
+      if (const auto toPrevious = carried_from(transform, middle_of(quad.corners))) {
         for (size_t corner = 0; corner < origin.size(); ++corner) {
           for (size_t axis = 0; axis < 3; ++axis) {
             const auto& row = toPrevious->rows[axis];
@@ -2826,13 +2922,14 @@ void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
     s_diagArc.store(arcPairs, std::memory_order_relaxed);
 
     if (blending) {
-      write_blended_blocks(weights, extraPictures, changesFrame, currentToPrevious, preparedTransforms, preparedPairs,
-                           origins, uniforms, alignment, blockCopies, vertices, vertexCopies);
+      moves = write_blended_blocks(weights, extraPictures, changesFrame, currentToPrevious, preparedTransforms,
+                                   preparedPairs, origins, uniforms, alignment, blockCopies, vertices, vertexCopies);
     }
   }
   // The index maps are emptied node-preservingly by the next
   // begin_frame_interpolation.
   retire_frame_transforms();
+  return moves;
 }
 
 void get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnostics& diagnostics) noexcept {

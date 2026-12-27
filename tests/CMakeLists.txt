@@ -323,6 +323,11 @@ if (AURORA_ENABLE_GX)
   target_link_libraries(picture_clock_tests PRIVATE gtest gtest_main)
   gtest_discover_tests(picture_clock_tests)
 
+  add_executable(picture_budget_tests picture_budget_test.cpp)
+  target_include_directories(picture_budget_tests PRIVATE ../lib)
+  target_link_libraries(picture_budget_tests PRIVATE gtest gtest_main)
+  gtest_discover_tests(picture_budget_tests)
+
   add_executable(temporal_plan_tests
     temporal_plan_test.cpp
     ../lib/gfx/temporal_plan.cpp

@@ -75,10 +75,13 @@ bool blends_pictures() noexcept;
 bool usually_several_pictures() noexcept;
 // The pictures to show of the frame that is complete now. False if frame interpolation does not decide that.
 bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures);
-// And these for the render worker: how long the first picture of a frame took to prepare, and pictures that were left
-// out because it was too late for them.
+// And these for the render worker: how long the first picture of a frame took to prepare, pictures that were left out
+// because it was too late for them, and frames that were shown as they are.
 void report_preparation(uint64_t nanos) noexcept;
 void report_skipped_picture() noexcept;
+void report_plain_frame() noexcept;
+// After another rate was set, on any thread.
+void reset_picture_budget() noexcept;
 // Follows the graphics card: a picture's commands have been submitted, and should be done by `latestNanos`. Returns a
 // number for note_picture_done, which may be called on any thread.
 uint32_t note_picture_submitted(uint64_t latestNanos) noexcept;

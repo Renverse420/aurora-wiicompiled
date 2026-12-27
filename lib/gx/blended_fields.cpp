@@ -2,6 +2,12 @@
 
 #include "../internal.hpp"
 
+// The guest's numbers can be NaN or infinite, and the checks for that must not be compiled away. Needs
+// -fno-finite-math-only.
+#if defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__
+#error "blended_fields.cpp must be compiled with -fno-finite-math-only."
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>

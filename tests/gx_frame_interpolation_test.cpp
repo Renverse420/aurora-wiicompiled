@@ -170,7 +170,7 @@ protected:
         m_vertices.append(vertices.data(), vertices.size());
       }
     }
-    finalize_frame_interpolation(weights, m_uniforms, 256, m_copies, m_vertices, m_vertexCopies);
+    m_moves = finalize_frame_interpolation(weights, m_uniforms, 256, m_copies, m_vertices, m_vertexCopies);
     std::vector<const uint8_t*> staged;
     for (size_t draw = 0; draw < draws.size(); ++draw) {
       staged.push_back(block(draw, 0, weights.size()));
@@ -211,6 +211,7 @@ protected:
   ByteBuffer m_uniforms;
   std::vector<uint32_t> m_own;
   std::vector<uint32_t> m_copies;
+  bool m_moves = false;
   ByteBuffer m_vertices;
   std::vector<uint32_t> m_ownVertices;
   std::vector<uint32_t> m_vertexCopies;
@@ -425,6 +426,71 @@ TEST_F(FrameInterpolationTest, LookAlikesKeepTheirPlaceInMemory) {
   run_frame({course, coin(0x5000, 90.f), coin(0x5000, 10.f)});
   EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), 95.f, 1e-3f);
   EXPECT_NEAR(staged_position(block(2, 0, 2)).m0.w(), 5.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, NamesTellLookAlikesApart) {
+  // The game has two copies of every model and shows them in turns, so their places in memory say little.
+  const Draw course{.geometry = 2, .slots = {translation(0.f, 0.f, -900.f)}};
+  const auto box = [](uint64_t object, float x) {
+    return Draw{.slots = {translation(x, 0.f, -500.f)}, .source = object_matrix(object, 3)};
+  };
+  run_frame({course, box(1, 0.f), box(2, 100.f)});
+  run_frame({course, box(2, 20.f), box(1, 80.f)});
+  EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), 60.f, 1e-3f);
+  EXPECT_NEAR(staged_position(block(2, 0, 2)).m0.w(), 40.f, 1e-3f);
+  // The first one goes out of sight, and a new one is where it was.
+  run_frame({course, box(2, 20.f), box(3, 80.f)});
+  EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), 20.f, 1e-3f);
+  EXPECT_NEAR(staged_position(block(2, 0, 2)).m0.w(), 80.f, 1e-3f);
+  // An item that was used up comes back as another one, far away and close to where a look-alike has just vanished.
+  run_frame({course, box(4, 3000.f), box(5, 0.f)});
+  run_frame({course, box(5, 2900.f)});
+  EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), 2900.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, AnObjectWithOtherGeometryMovesOn) {
+  // Another level of detail, or vertices that are animated.
+  const Draw course{.geometry = 2, .slots = {translation(0.f, 0.f, -900.f)}};
+  const uint64_t name = object_matrix(1, 0);
+  run_frame({course, {.geometry = 5, .slots = {translation(0.f, 0.f, -500.f)}, .source = name}});
+  run_frame({course,
+             {.geometry = 6, .slots = {translation(90.f, 0.f, -500.f)}, .material = 8, .source = name},
+             {.geometry = 7, .slots = {translation(90.f, 0.f, -500.f)}, .material = 9, .source = name}});
+  EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), 45.f, 1e-3f);
+  EXPECT_NEAR(staged_position(block(2, 0, 2)).m0.w(), 45.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, TwoCamerasMayShareAView) {
+  // As in the award ceremony. One of them is put elsewhere.
+  const auto frame = [](float first, float second) {
+    std::vector<Draw> draws;
+    for (HashType geometry = 1; geometry <= 3; ++geometry) {
+      draws.push_back({.geometry = geometry, .slots = {translation(3000.f * geometry, 0.f, first)}});
+      draws.push_back({.geometry = geometry + 10,
+                       .slots = {translation(100.f * geometry, 0.f, second)},
+                       .projection = projection(-0.5f)});
+    }
+    return draws;
+  };
+  run_frame(frame(-9000.f, -500.f));
+  run_frame(frame(-8920.f, -500.f));
+  run_frame(frame(-7520.f, -480.f));
+  EXPECT_NEAR(staged_position(block(0, 0, 2)).m2.w(), -7520.f, 1e-2f);
+  EXPECT_NEAR(staged_position(block(1, 0, 2)).m2.w(), -490.f, 1e-2f);
+}
+
+TEST_F(FrameInterpolationTest, ItSaysWhetherAnythingMoves) {
+  const auto pane = [](float x) {
+    return Draw{.slots = {translation(x, 0.f, 0.f)}, .source = 0x1000, .flat = true};
+  };
+  const Draw dust{.slots = {translation(0.f, 0.f, 0.f)}, .quads = {particle(1, 0.f, 0.f, -500.f)}};
+  run_frame({pane(5.f), dust});
+  run_frame({pane(5.f), dust});
+  EXPECT_FALSE(m_moves);
+  run_frame({pane(6.f), dust});
+  EXPECT_TRUE(m_moves);
+  run_frame({pane(6.f), {.slots = {translation(0.f, 0.f, 0.f)}, .quads = {particle(1, 0.f, 1.f, -500.f)}}});
+  EXPECT_TRUE(m_moves);
 }
 
 TEST_F(FrameInterpolationTest, AnObjectThatChangesItsMaterialMovesOn) {

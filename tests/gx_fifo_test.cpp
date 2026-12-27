@@ -2573,6 +2573,19 @@ TEST_F(GXInterpolationTest, AMatrixIsKnownByItsPlaceUntilItIsLoadedAgain) {
   GXLoadPosMtxIndx(2, GX_PNMTX4);
   decode_fifo(flush_and_capture());
   EXPECT_EQ(gxState().pnMtxSources[4].address, reinterpret_cast<uintptr_t>(&array[2]));
+
+  // Or its name, if somebody knows whose array it is.
+  GXSetPosMtxArrayObject(0x80123450);
+  GXLoadPosMtxIndx(2, GX_PNMTX4);
+  GXLoadPosMtxImm(&mtx, GX_PNMTX0);
+  GXSetPosMtxObject(GX_PNMTX0, 0x80123450, 1);
+  decode_fifo(flush_and_capture());
+  EXPECT_EQ(gxState().pnMtxSources[4].address, aurora::gx::object_matrix(0x80123450, 2));
+  EXPECT_EQ(gxState().pnMtxSources[0].address, aurora::gx::object_matrix(0x80123450, 1));
+  GXSetPosMtxArrayObject(0);
+  GXLoadPosMtxIndx(1, GX_PNMTX4);
+  decode_fifo(flush_and_capture());
+  EXPECT_EQ(gxState().pnMtxSources[4].address, reinterpret_cast<uintptr_t>(&array[1]));
 }
 
 TEST_F(GXInterpolationTest, AnOwnerCountsForTheNextQuadOnly) {
