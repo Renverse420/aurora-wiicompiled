@@ -405,8 +405,19 @@ struct GXState {
     operator bool() const noexcept { return handle.operator bool(); }
   };
 
+  // Where a position matrix was loaded from, to find what is drawn with it in the previous frame.
+  struct MatrixSource {
+    // 0 if nobody said.
+    uint64_t address = 0;
+    // The draws that were recorded with it.
+    u32 draws = 0;
+  };
+
   // Decoded state
   std::array<PnMtx, MaxPnMtx> pnMtx;
+  std::array<MatrixSource, MaxPnMtx> pnMtxSources{};
+  // The object that the next draw's vertices were calculated for, or 0.
+  uint64_t vertexOwner = 0;
   u32 currentPnMtx;
   Mat4x4<float> proj;
   GXProjectionType projType; // for GXGetProjectionv

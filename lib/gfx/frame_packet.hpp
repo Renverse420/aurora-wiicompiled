@@ -264,6 +264,7 @@ struct FramePacket {
   bool planned = false;
   std::vector<BlendedPicture> pictures;
   std::vector<uint32_t> blendedBlocks;
+  std::vector<uint32_t> blendedVertices;
 };
 
 } // namespace aurora::gfx::detail

@@ -199,6 +199,7 @@ if (AURORA_ENABLE_GX)
 
   add_executable(gx_frame_interpolation_tests
     gx_frame_interpolation_test.cpp
+    ../lib/gx/blended_fields.cpp
     ../lib/gx/frame_interpolation.cpp
     ../lib/gx/scene_motion.cpp
   )
@@ -287,6 +288,7 @@ if (AURORA_ENABLE_GX)
   gtest_discover_tests(render_worker_tests)
 
   add_executable(gfx_recording_tests
+    blended_fields_test.cpp
     gfx_recording_test.cpp
     render_target_layout_test.cpp
     scene_motion_frames_test.cpp

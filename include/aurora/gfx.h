@@ -99,17 +99,32 @@ typedef struct {
   uint32_t matches;
   // Matched transforms the motion gate rejected; their draws repeat the end pose in every picture.
   uint32_t frozen;
-  // Of those: moved past the teleport distance even after removing camera rotation, or turned more
-  // than 90 degrees in one frame. The rest had malformed matrices (non-finite, or collapsed to a point).
+  // Of those: moved past the teleport distance even after removing camera rotation, or turned with
+  // the whole view. The rest had malformed matrices (non-finite, or collapsed to a point).
   uint32_t frozenMoved;
   uint32_t frozenTurned;
   // Matched transforms interpolated along the camera-rotation arc.
   uint32_t rotationCompensated;
+  // Parts that turned more than 90 degrees, like wheels at speed, and are shown turning.
+  uint32_t spinning;
+  // Draws whose textures, lights or colours change between the frames.
+  uint32_t changed;
+  // 2D draws that move.
+  uint32_t flat;
+  // Draws found again by where their matrix is in memory.
+  uint32_t placed;
+  // Draws without a predecessor, moved along with what is next to them or with the camera.
+  uint32_t carried;
+  // Quads of objects, that is particles, that move from where they were, and those that are new.
+  uint32_t particles;
+  uint32_t newParticles;
   uint32_t eligible;
   uint64_t framesSealed;
   uint64_t framesLowMatch;
   // Frames the guest completed late.
   uint64_t framesLate;
+  // Views whose camera was put elsewhere.
+  uint64_t cuts;
 } AuroraFrameInterpolationDiagnostics;
 
 void aurora_get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnostics* diagnostics);

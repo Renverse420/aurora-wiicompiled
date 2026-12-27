@@ -147,18 +147,24 @@ void set_render_scissor(const gfx::ClipRect& scissor) noexcept { g_gxState.rende
 namespace detail {
 std::atomic_uint32_t g_frameInterpolationFps{0};
 std::atomic_bool g_frameInterpolationRecording{false};
+std::atomic_bool g_frameInterpolationBlending{false};
 }
+} // namespace aurora::gx
+namespace aurora::gfx::testing {
+std::vector<std::pair<uint64_t, size_t>> ownedQuads;
+} // namespace aurora::gfx::testing
+namespace aurora::gx {
 FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType, HashType, HashType,
                                                                 HashType) noexcept {
   return {};
 }
-uint32_t record_interpolation_draw(const FrameInterpolationDrawIdentity&, const Mat4x4<float>&, uint16_t,
-                                   const InterpolatedUniformLayout&, uint32_t) noexcept {
-  return 0;
-}
+uint32_t record_interpolation_draw(const InterpolatedDraw&, const InterpolatedUniformLayout&) noexcept { return 0; }
 void extend_interpolation_draw(uint16_t, uint32_t) noexcept {}
+void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices, uint32_t) noexcept {
+  gfx::testing::ownedQuads.emplace_back(owner, vertices.size());
+}
 // As if the rows of every draw were at word 48 of the storage buffer.
-std::optional<uint32_t> stage_motion_rows(bool) noexcept { return 48; }
+std::optional<uint32_t> stage_motion_rows() noexcept { return 48; }
 DrawPlacement draw_placement() noexcept {
   return {.guestOrigin = {g_gxState.logicalViewport.left, g_gxState.logicalViewport.top}, .scale = {1.f, 1.f}};
 }
@@ -173,7 +179,9 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept { return {}; }
 ShaderInfo build_shader_info(const ShaderConfig& config) noexcept { return {}; }
 gfx::Range build_uniform(const ShaderInfo& info) noexcept { return {.size = 1}; }
-gfx::Range build_uniform(const ShaderInfo& info, ByteBuffer& scratch) noexcept {
+gfx::Range build_uniform(const ShaderInfo& info, const ShaderConfig&, ByteBuffer& scratch,
+                         BlendedFields& fields) noexcept {
+  fields = {};
   scratch.clear();
   scratch.append_zeroes(4096);
   return {.size = 1};

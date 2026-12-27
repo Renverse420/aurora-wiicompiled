@@ -830,7 +830,7 @@ void end_frame(EndFrameCallback callback) {
   }
   // Blended blocks are written into the mapped staging buffer, so this precedes the unmap.
   gx::finalize_frame_interpolation(weights, frame.uniforms, g_resources.limits.minUniformBufferOffsetAlignment,
-                                   frame.blendedBlocks);
+                                   frame.blendedBlocks, frame.verts, frame.blendedVertices);
   if (temporal::active()) {
     gx::describe_scene_motion(frame.temporalFrame);
   }
@@ -866,10 +866,15 @@ void end_frame(EndFrameCallback callback) {
               temporal::begin_replay(weight);
               gx::g_drawsWithoutCopiesAreStill = !first;
               gx::g_blendedBlocks = std::span{packet.blendedBlocks}.subspan(index * blendedDraws, blendedDraws);
+              gx::g_blendedVertices =
+                  packet.blendedVertices.empty()
+                      ? std::span<const uint32_t>{}
+                      : std::span{packet.blendedVertices}.subspan(index * blendedDraws, blendedDraws);
               for (const auto& op : packet.ops) {
                 detail::encode_replay_op(cmd, packet, op, weight);
               }
               gx::g_blendedBlocks = {};
+              gx::g_blendedVertices = {};
               temporal::finish_replay(cmd, packet);
             },
         .frame = &packet,

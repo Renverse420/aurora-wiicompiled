@@ -84,9 +84,16 @@ protected:
                                      .normalOffset = 80 + 48 * (MaxPnMtx + MaxTexMtx),
                                      .indexedMatrices = bones != 1};
     record_interpolation_draw(
-        make_interpolation_draw_identity(geometry * 1000, geometry * 1000 + 500, texture, geometry * 1000 + 501),
-        projection, bones, layout, vertices);
-    const auto place = stage_motion_rows(solid);
+        {
+            .identity = make_interpolation_draw_identity(geometry * 1000, geometry * 1000 + 500, texture,
+                                                         geometry * 1000 + 501),
+            .projection = projection,
+            .usedPnMtxMask = bones,
+            .vertices = vertices,
+            .solid = solid,
+        },
+        layout);
+    const auto place = stage_motion_rows();
     EXPECT_TRUE(place);
     return {place.value_or(0)};
   }

@@ -106,6 +106,17 @@ extern "C" {
 #define GX_AURORA_INVALIDATE_TEX_ALL 0x0043
 
 /**
+ * Says where in memory the position matrix in a slot was loaded from. Must be followed by a u8 slot (0-9) and a u64
+ * address, after the load itself. See GXSetPosMtxSource.
+ */
+#define GX_AURORA_MTX_SOURCE 0x0044
+
+/**
+ * Says which object the next quad belongs to. Must be followed by a u64 key. See GXSetVertexOwner.
+ */
+#define GX_AURORA_VERTEX_OWNER 0x0045
+
+/**
  * Asynchronous readback of EFB points.
  *
  * Command format:
@@ -220,6 +231,19 @@ void GX2SetPolygonOffset(f32 mFrontOffset, f32 mFrontScale, f32 mBackOffset, f32
  * Load an arbitrary 4x4 projection matrix, avoiding the 6-parameter hardware encoding.
  */
 void GXSetProjectionFull(const void* mtx);
+
+/**
+ * After GXLoadPosMtxImm: where the guest has the matrix. An object mostly keeps its matrices in one place, so frame
+ * interpolation knows by it which of many alike a draw was in the previous frame. Does nothing without interpolation.
+ */
+void GXSetPosMtxSource(u32 id, const void* source);
+
+/**
+ * Before GXBegin(GX_QUADS, .., 4): the guest has calculated the four corners itself, for an object that `key` tells from
+ * all others as long as it exists, like a particle. Frame interpolation then moves the corners from where that object's
+ * were in the previous frame. Counts for the next draw only, and does nothing without interpolation.
+ */
+void GXSetVertexOwner(u64 key);
 
 /**
  * Create an offscreen framebuffer and switch rendering to it.

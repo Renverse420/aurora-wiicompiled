@@ -97,7 +97,12 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   DrawImmediateData immediateData = data.immediateData;
   const uint32_t blendedBlock =
       data.blendedDraw < g_blendedBlocks.size() ? g_blendedBlocks[data.blendedDraw] : NoBlendedCopy;
-  if (g_drawsWithoutCopiesAreStill && blendedBlock == NoBlendedCopy) {
+  const uint32_t blendedVertices =
+      data.blendedDraw < g_blendedVertices.size() ? g_blendedVertices[data.blendedDraw] : NoBlendedCopy;
+  if (blendedVertices != NoBlendedCopy) {
+    immediateData.vtxStart = blendedVertices;
+  }
+  if (g_drawsWithoutCopiesAreStill && blendedBlock == NoBlendedCopy && blendedVertices == NoBlendedCopy) {
     // Shown at its final place since the first picture of this frame.
     immediateData.motion = still_motion(immediateData.motion);
   }

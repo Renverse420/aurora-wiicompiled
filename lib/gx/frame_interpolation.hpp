@@ -1,5 +1,6 @@
 #pragma once
 
+#include "blended_fields.hpp"
 #include "gx.hpp"
 
 #include "aurora/gfx.h"
@@ -33,6 +34,8 @@ struct FrameInterpolationDrawIdentity {
   // Hash of the per-vertex PNMTXIDX stream. Matrix values animate, but this topology decides which
   // absolute palette slot each vertex reads, so it must match across a pair.
   HashType matrixTopology = 0;
+  // The geometry alone, for a draw whose material changes.
+  HashType shape = 0;
 };
 
 FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType geometry, HashType pipeline,
@@ -51,9 +54,26 @@ struct InterpolatedUniformLayout {
   size_t projectionOffset = 0;
   size_t positionOffset = 0;
   size_t normalOffset = 0;
+  // What else blends, if anything. Read only during record_interpolation_draw.
+  const BlendedFields* fields = nullptr;
   // Slot the live matrix occupies; a compacted position region holds it at 0.
   size_t currentMatrix = 0;
   bool indexedMatrices = false;
+};
+
+// What is remembered of a draw besides its uniform block.
+struct InterpolatedDraw {
+  FrameInterpolationDrawIdentity identity;
+  Mat4x4<float> projection{};
+  // The position matrices that its vertices use.
+  uint16_t usedPnMtxMask = 1;
+  uint32_t vertices = 0;
+  // It hides what is behind it. Such draws tell how the camera moved.
+  bool solid = false;
+  // Drawn without perspective, as the 2D layers are.
+  bool flat = false;
+  // Its quads belong to objects, and follow with record_interpolation_quad.
+  bool owned = false;
 };
 
 namespace detail {
@@ -62,6 +82,7 @@ namespace detail {
 extern std::atomic_uint32_t g_frameInterpolationFps;
 // Latched per frame by begin_frame_interpolation.
 extern std::atomic_bool g_frameInterpolationRecording;
+extern std::atomic_bool g_frameInterpolationBlending;
 } // namespace detail
 
 // 0 when interpolation is disabled, DisplayRate, or the wanted pictures per second.
@@ -72,6 +93,10 @@ inline uint32_t frame_interpolation_fps() noexcept {
 inline bool frame_interpolation_active() noexcept {
   return detail::g_frameInterpolationRecording.load(std::memory_order_acquire);
 }
+// Whether pictures in between may be wanted of the frame being recorded.
+inline bool frame_interpolation_blends() noexcept {
+  return detail::g_frameInterpolationBlending.load(std::memory_order_acquire);
+}
 
 void set_frame_interpolation_fps(uint32_t targetFps) noexcept;
 
@@ -80,6 +105,8 @@ constexpr uint32_t NoBlendedCopy = UINT32_MAX;
 // While a picture in between is encoded on this thread: for each draw recorded for interpolation the place of its block
 // in that picture, or NoBlendedCopy. Empty for the frame itself.
 extern thread_local std::span<const uint32_t> g_blendedBlocks;
+// The same for its vertices.
+extern thread_local std::span<const uint32_t> g_blendedVertices;
 
 // Counts guest frames that missed their retrace, for the diagnostics.
 void report_producer_paced(bool paced) noexcept;
@@ -87,25 +114,29 @@ void report_producer_paced(bool paced) noexcept;
 // `blending`: pictures in between may be wanted of the frame that starts.
 void begin_frame_interpolation(bool blending) noexcept;
 // Once the frame is recorded. `weights` are the moments its pictures show, 0 the previous frame and 1 this one, in
-// order. Appends the blocks of all but the last to `uniforms`, the frame's staging, and puts their places into `copies`:
-// those of the first picture, then those of the next. The last picture is the frame itself: its own blocks are changed,
-// unless it shows the frame's end.
+// order. Appends the blocks of all but the last to `uniforms`, the frame's staging, and puts their places into
+// `blockCopies`: those of the first picture, then those of the next. The last picture is the frame itself: its own blocks
+// are changed, unless it shows the frame's end. The same goes for the vertices of quads that belong to objects.
 void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& uniforms, size_t alignment,
-                                  std::vector<uint32_t>& copies) noexcept;
+                                  std::vector<uint32_t>& blockCopies, ByteBuffer& vertices,
+                                  std::vector<uint32_t>& vertexCopies) noexcept;
 // Without pictures in between.
 void finalize_frame_interpolation() noexcept;
 // Fills the observability snapshot behind aurora_get_frame_interpolation_diagnostics.
 void get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnostics& diagnostics) noexcept;
 
-// Records one perspective draw. Returns its number, which finds its blocks in g_blendedBlocks.
-uint32_t record_interpolation_draw(const FrameInterpolationDrawIdentity& identity, const Mat4x4<float>& projection,
-                                   uint16_t usedPnMtxMask, const InterpolatedUniformLayout& uniformLayout,
-                                   uint32_t vertices) noexcept;
+// Records one draw, with the matrices as they are loaded. Returns its number, which finds its blocks in
+// g_blendedBlocks.
+uint32_t record_interpolation_draw(const InterpolatedDraw& draw,
+                                   const InterpolatedUniformLayout& uniformLayout) noexcept;
+
+// Adds a quad to the draw recorded last: four vertices, each starting with its place as three big-endian numbers, which
+// are at `stagedOffset` in the frame's staging. `owner` is the object that they were calculated for.
+void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices, uint32_t stagedOffset) noexcept;
 
 // For DLSS: reserves the rows that lead the vertices of the draw recorded last into the previous picture, which are
-// written when the frame is complete. Returns their place in the storage buffer in words. `solid` draws tell how the
-// camera moved.
-std::optional<uint32_t> stage_motion_rows(bool solid) noexcept;
+// written when the frame is complete. Returns their place in the storage buffer in words.
+std::optional<uint32_t> stage_motion_rows() noexcept;
 // Says what is known about the scene's movement once the frame is complete.
 void describe_scene_motion(gfx::temporal::Frame& frame) noexcept;
 

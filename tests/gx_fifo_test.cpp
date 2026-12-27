@@ -6,6 +6,7 @@
 
 #include "gx_test_common.hpp"
 #include "__gx.h"
+#include "gx/frame_interpolation.hpp"
 #include "gx/regs.hpp"
 
 #define SDL_MAIN_HANDLED
@@ -2512,6 +2513,95 @@ TEST_F(GXFifoTest, LoadPosMtxImm_Translation) {
   EXPECT_FLOAT_EQ(decoded.m0[3], 10.0f);
   EXPECT_FLOAT_EQ(decoded.m1[3], 20.0f);
   EXPECT_FLOAT_EQ(decoded.m2[3], 30.0f);
+}
+
+// --- What frame interpolation is told: GXSetPosMtxSource, GXSetVertexOwner ---
+
+namespace aurora::gfx::testing {
+extern std::vector<std::pair<uint64_t, size_t>> ownedQuads;
+} // namespace aurora::gfx::testing
+
+class GXInterpolationTest : public GXFifoTest {
+protected:
+  void SetUp() override {
+    GXFifoTest::SetUp();
+    enable(true);
+    aurora::gfx::testing::ownedQuads.clear();
+  }
+  void TearDown() override {
+    enable(false);
+    GXFifoTest::TearDown();
+  }
+  static void enable(bool enabled) {
+    aurora::gx::detail::g_frameInterpolationFps = enabled ? 120 : 0;
+    aurora::gx::detail::g_frameInterpolationRecording = enabled;
+    aurora::gx::detail::g_frameInterpolationBlending = enabled;
+  }
+  static void quad(GXPrimitive primitive = GX_QUADS) {
+    GXBegin(primitive, GX_VTXFMT0, 4);
+    for (int i = 0; i < 4; ++i) {
+      GXPosition3f32(1.f, 2.f, 3.f);
+    }
+    GXEnd();
+  }
+  // A camera, vertices of three numbers, and nothing else.
+  static void scene(GXProjectionType type = GX_PERSPECTIVE) {
+    const float matrix[4][4] = {{1.8f, 0, 0, 0}, {0, 2.4f, 0, 0}, {0, 0, -0.001f, -1.f}, {0, 0, -1.f, 0}};
+    GXSetProjection(matrix, type);
+    GXClearVtxDesc();
+    GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+  }
+};
+
+TEST_F(GXInterpolationTest, AMatrixIsKnownByItsPlaceUntilItIsLoadedAgain) {
+  aurora::Mat3x4<float> mtx{};
+  GXLoadPosMtxImm(&mtx, GX_PNMTX1);
+  GXSetPosMtxSource(GX_PNMTX1, &mtx);
+  decode_fifo(capture_fifo());
+  EXPECT_EQ(gxState().pnMtxSources[1].address, reinterpret_cast<uintptr_t>(&mtx));
+  EXPECT_EQ(gxState().pnMtxSources[0].address, 0u);
+  gxState().pnMtxSources[2].address = 7;
+  GXLoadPosMtxImm(&mtx, GX_PNMTX1);
+  decode_fifo(capture_fifo());
+  EXPECT_EQ(gxState().pnMtxSources[1].address, 0u);
+  EXPECT_EQ(gxState().pnMtxSources[2].address, 7u);
+
+  // From an array the place comes along.
+  std::array<aurora::Mat3x4<float>, 3> array{};
+  GXSETARRAY(GX_POS_MTX_ARRAY, array.data(), sizeof(array), sizeof(array[0]), true);
+  GXLoadPosMtxIndx(2, GX_PNMTX4);
+  decode_fifo(flush_and_capture());
+  EXPECT_EQ(gxState().pnMtxSources[4].address, reinterpret_cast<uintptr_t>(&array[2]));
+}
+
+TEST_F(GXInterpolationTest, AnOwnerCountsForTheNextQuadOnly) {
+  scene();
+  GXSetVertexOwner(5);
+  quad();
+  quad();
+  GXSetVertexOwner(6);
+  quad(GX_TRIANGLESTRIP);
+  quad();
+  decode_fifo(capture_fifo());
+  const auto& quads = aurora::gfx::testing::ownedQuads;
+  ASSERT_EQ(quads.size(), 1u);
+  EXPECT_EQ(quads[0].first, 5u);
+}
+
+TEST_F(GXInterpolationTest, OnlyTheScenesQuadsAreOwned) {
+  scene(GX_ORTHOGRAPHIC);
+  GXSetVertexOwner(5);
+  quad();
+  decode_fifo(capture_fifo());
+  EXPECT_TRUE(aurora::gfx::testing::ownedQuads.empty());
+  // Without interpolation nothing is said at all.
+  enable(false);
+  capture_fifo();
+  aurora::Mat3x4<float> mtx{};
+  GXSetVertexOwner(5);
+  GXSetPosMtxSource(GX_PNMTX0, &mtx);
+  EXPECT_TRUE(capture_fifo().empty());
 }
 
 // --- GXLoadNrmMtxImm (XF 0x400-0x459) ---
