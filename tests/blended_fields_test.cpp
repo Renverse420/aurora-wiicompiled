@@ -99,6 +99,17 @@ TEST(FieldBlenderTest, AGlintThatStartsOverIsNotSweptBack) {
   EXPECT_NEAR(glint.next(shifted(-2.95f, 0.f)).m0.w(), -2.975f, 1e-5f);
 }
 
+TEST(FieldBlenderTest, AheadOfTheFrameAPictureOfAnAnimationIsTheNewOne) {
+  Texture frames{1};
+  frames.next(shifted(0.25f, 0.f));
+  frames.next(shifted(0.25f, 0.f));
+  EXPECT_NEAR(frames.next(shifted(0.5f, 0.f), 1.2f).m0.w(), 0.5f, 1e-6f);
+  // One that runs goes on.
+  Texture running{1};
+  running.next(shifted(0.1f, 0.f));
+  EXPECT_NEAR(running.next(shifted(0.2f, 0.f), 1.5f).m0.w(), 0.25f, 1e-6f);
+}
+
 TEST(FieldBlenderTest, NumbersThatAreNoneStayWhatTheyAre) {
   Texture texture{1};
   texture.next(shifted(std::numeric_limits<float>::infinity(), 0.25f));

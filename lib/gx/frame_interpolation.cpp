@@ -838,6 +838,10 @@ bool evaluate_affine_pair(const PreparedAffinePair& pair, float weight,
   for (size_t i = 0; i < 3; ++i) {
     interpolatedScale[i] = pair.previousScale[i] +
                            (pair.currentScale[i] - pair.previousScale[i]) * weight;
+    // What shrinks is gone at some point, and does not come out of the other side.
+    if (weight > 1.0f && interpolatedScale[i] * pair.currentScale[i] < 0.0f) {
+      interpolatedScale[i] = 0.0f;
+    }
     interpolatedTranslation[i] =
         pair.previousTranslation[i] +
         (pair.currentTranslation[i] - pair.previousTranslation[i]) * weight;
@@ -1492,7 +1496,7 @@ Corners blend_corners(const Corners& from, const Corners& to, float weight) noex
     const float wayLength = std::sqrt(dot3(way, way));
     const float startLength = std::sqrt(dot3(before[corner], before[corner]));
     const float endLength = std::sqrt(dot3(after[corner], after[corner]));
-    const float length = startLength + (endLength - startLength) * weight;
+    const float length = std::max(startLength + (endLength - startLength) * weight, 0.0f);
     const float scale = wayLength > kMinimumScale ? length / wayLength : 0.0f;
     for (size_t axis = 0; axis < 3; ++axis) {
       blended[corner][axis] = start[axis] + (end[axis] - start[axis]) * weight + way[axis] * scale;
@@ -1942,7 +1946,7 @@ bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
   // A picture this close to the end of the frame is the frame.
   constexpr float EndWeight = 0.998f;
   const size_t extraPictures = weights.empty() ? 0 : weights.size() - 1;
-  const bool changesFrame = !weights.empty() && weights.back() < EndWeight;
+  const bool changesFrame = !weights.empty() && std::abs(weights.back() - 1.0f) > 1.0f - EndWeight;
   const bool blending = s_blending && (extraPictures != 0 || changesFrame);
   bool moves = false;
   // Below this bound a direct all-pairs build is cheaper than setting up the

@@ -270,6 +270,32 @@ TEST_F(FrameInterpolationTest, EveryPictureShowsItsOwnMoment) {
   EXPECT_NEAR(staged_position(block(0, 0, 1)).m0.w(), 150.f, 1e-3f);
 }
 
+TEST_F(FrameInterpolationTest, PicturesMayBeAhead) {
+  // Half a step further than the frame: everything goes on as it did, but nothing turns inside out.
+  const auto shrunk = [](float scale, float x) {
+    return Mat3x4<float>{{scale, 0.f, 0.f, x}, {0.f, scale, 0.f, 0.f}, {0.f, 0.f, scale, -500.f}};
+  };
+  const auto puff = [](float x, float size, float color) {
+    return Draw{.slots = {translation(0.f, 0.f, 0.f)}, .color = color, .quads = {particle(1, x, 0.f, -500.f, size)}};
+  };
+  run_frame({{.slots = {rotation_z(0.f, 0.f, 0.f, -500.f)}, .color = 0.5f},
+             {.geometry = 2, .slots = {shrunk(1.f, 0.f)}},
+             puff(0.f, 10.f, 0.2f)});
+  run_frame({{.slots = {rotation_z(10.f, 100.f, 0.f, -500.f)}, .color = 0.9f},
+             {.geometry = 2, .slots = {shrunk(0.1f, 10.f)}},
+             puff(20.f, 2.f, 0.f)},
+            {0.7f, 1.5f});
+  EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w(), 70.f, 1e-2f);
+  // The last one is the frame itself, in its own place.
+  EXPECT_NEAR(staged_position(block(0, 1, 2)).m0.w(), 150.f, 1e-2f);
+  EXPECT_NEAR(staged_position(block(0, 1, 2)).m0.x(), std::cos(15.f * 3.14159265f / 180.f), 1e-3f);
+  EXPECT_NEAR(staged_color(block(0, 1, 2)), 1.f, 1e-6f);
+  EXPECT_NEAR(staged_position(block(1, 1, 2)).m0.x(), 0.f, 1e-6f);
+  EXPECT_NEAR(staged_position(block(1, 1, 2)).m0.w(), 15.f, 1e-3f);
+  expect_corners(particle(1, 30.f, 0.f, -500.f, 0.f).corners, 2, 1, 2);
+  EXPECT_NEAR(staged_color(block(2, 1, 2)), 0.f, 1e-6f);
+}
+
 TEST_F(FrameInterpolationTest, WhatDoesNotMoveNeedsNoCopy) {
   const Draw still{.slots = {translation(5.f, 6.f, -500.f)}};
   run_frame({still, {.geometry = 2, .slots = {translation(0.f, 0.f, -500.f)}}});

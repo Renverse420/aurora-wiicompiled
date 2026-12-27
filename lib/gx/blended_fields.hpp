@@ -73,10 +73,13 @@ private:
     uint16_t count = 0;
     // Shows the last frame's state until the new frame has fully arrived.
     bool held = false;
+    // Colors: they stay in the range from 0 to 1, unless they were outside already.
+    bool colors = false;
     // Where the numbers it starts from are in m_before.
     uint32_t before = 0;
   };
-  void add(size_t offset, std::span<const float> before, std::span<const float> after, bool held);
+  void add(size_t offset, std::span<const float> before, std::span<const float> after, bool held = false,
+           bool colors = false);
 
   std::vector<Change> m_changes;
   std::vector<float> m_before;

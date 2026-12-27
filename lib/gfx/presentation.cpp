@@ -512,6 +512,8 @@ void collect_finished_pictures() noexcept {
 }
 
 PictureClock g_pictureClock;
+// How far ahead of the clock the pictures are, in steps.
+std::atomic<float> g_picturesAhead = 0.f;
 std::atomic<double> g_pictureDelay = 0.0;
 std::atomic_uint64_t g_pictureStalls = 0;
 
@@ -607,6 +609,7 @@ bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures
     g_pictureDelay.store(0.0, std::memory_order_relaxed);
     return false;
   }
+  const float ahead = g_picturesAhead.load(std::memory_order_relaxed);
   const auto times = picture_times(wanted_spacing(schedule.intervalNanos));
   const uint64_t ready = completeNanos + g_preparation.nanos() + g_pictureWork.nanos() + times.latestLead;
   for (const auto& planned :
@@ -615,7 +618,7 @@ bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures
         .showNanos = planned.showNanos,
         .presentNanos = planned.showNanos - times.earliestLead,
         .latestNanos = planned.showNanos - times.latestLead,
-        .weight = planned.weight,
+        .weight = planned.weight + ahead,
     });
   }
   g_pictureDelay.store(g_pictureClock.delay_nanos(), std::memory_order_relaxed);
@@ -825,6 +828,10 @@ void aurora_set_guest_write_hooks(AuroraGuestWriteGenerationCallback generation,
 void aurora_set_frame_interpolation_fps(uint32_t targetFps) {
   aurora::gx::set_frame_interpolation_fps(targetFps);
   aurora::gfx::presentation::reset_picture_budget();
+}
+
+void aurora_set_frame_interpolation_ahead(float steps) {
+  aurora::gfx::presentation::g_picturesAhead.store(std::clamp(steps, 0.f, 1.f), std::memory_order_relaxed);
 }
 
 uint32_t aurora_get_interpolated_picture_rate() {

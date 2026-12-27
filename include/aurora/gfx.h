@@ -135,6 +135,9 @@ void aurora_get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnost
 #define AURORA_INTERPOLATION_DISPLAY_RATE 1
 void aurora_set_frame_interpolation_fps(uint32_t targetFps);
 uint32_t aurora_get_frame_interpolation_fps();
+// Shows everything where it is about to be, by this part of a step from one frame to the next, up to a whole one. The
+// pictures come that much closer to what the game is doing, but things that suddenly change their direction overshoot.
+void aurora_set_frame_interpolation_ahead(float steps);
 // Pictures per second this gives at the moment, 0 while the frames are shown as they are.
 uint32_t aurora_get_interpolated_picture_rate();
 typedef struct {

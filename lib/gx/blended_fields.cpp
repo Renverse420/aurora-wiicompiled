@@ -99,7 +99,8 @@ void FieldBlender::clear() noexcept {
   m_before.clear();
 }
 
-void FieldBlender::add(size_t offset, std::span<const float> before, std::span<const float> after, bool held) {
+void FieldBlender::add(size_t offset, std::span<const float> before, std::span<const float> after, bool held,
+                       bool colors) {
   if (std::memcmp(before.data(), after.data(), after.size_bytes()) == 0) {
     return;
   }
@@ -107,6 +108,7 @@ void FieldBlender::add(size_t offset, std::span<const float> before, std::span<c
       .offset = static_cast<uint16_t>(offset),
       .count = static_cast<uint16_t>(before.size()),
       .held = held,
+      .colors = colors,
       .before = static_cast<uint32_t>(m_before.size()),
   });
   m_before.insert(m_before.end(), before.begin(), before.end());
@@ -122,7 +124,7 @@ FieldBlender::Changes FieldBlender::compare(const BlendedFields& fields, const u
     std::array<float, MaxChange> after;
     std::memcpy(before.data(), previous + offset, count * sizeof(float));
     std::memcpy(after.data(), current + offset, count * sizeof(float));
-    add(offset, {before.data(), count}, {after.data(), count}, false);
+    add(offset, {before.data(), count}, {after.data(), count}, false, true);
   }
 
   for (size_t i = 0; i < fields.textureMatricesUsed; ++i) {
@@ -173,7 +175,14 @@ FieldBlender::Changes FieldBlender::compare(const BlendedFields& fields, const u
         std::array<float, LightFloats> after;
         std::memcpy(before.data(), previous + offset, sizeof(before));
         std::memcpy(after.data(), current + offset, sizeof(after));
-        add(offset, before, after, false);
+        constexpr size_t Color = offsetof(Light, color) / sizeof(float);
+        constexpr size_t Attenuation = offsetof(Light, cosAtt) / sizeof(float);
+        const std::span from{before};
+        const std::span to{after};
+        add(offset, from.first(Color), to.first(Color));
+        add(offset + offsetof(Light, color), from.subspan(Color, Attenuation - Color),
+            to.subspan(Color, Attenuation - Color), false, true);
+        add(offset + offsetof(Light, cosAtt), from.subspan(Attenuation), to.subspan(Attenuation));
       }
     }
   }
@@ -187,9 +196,12 @@ void FieldBlender::write(const Changes& changes, const uint8_t* current, float w
     std::array<float, MaxChange> shown;
     const float* const before = m_before.data() + change.before;
     std::memcpy(after.data(), current + change.offset, change.count * sizeof(float));
+    const float shownWeight = !change.held ? weight : weight < 1.f ? 0.f : 1.f;
     for (size_t i = 0; i < change.count; ++i) {
-      const float way = after[i] - before[i];
-      const float value = before[i] + (change.held ? 0.f : way * weight);
+      float value = before[i] + (after[i] - before[i]) * shownWeight;
+      if (change.colors) {
+        value = std::clamp(value, std::min({before[i], after[i], 0.f}), std::max({before[i], after[i], 1.f}));
+      }
       shown[i] = std::isfinite(value) ? value : after[i];
     }
     std::memcpy(block + change.offset, shown.data(), change.count * sizeof(float));
