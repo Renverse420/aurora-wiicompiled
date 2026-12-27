@@ -8,6 +8,7 @@
 #include "readback/readback.hpp"
 #include "depth_peek.hpp"
 #include "color_peek.hpp"
+#include "presentation.hpp"
 #include "recording.hpp"
 #include "render_worker.hpp"
 #include "resource_cache.hpp"
@@ -783,8 +784,8 @@ bool begin_frame() {
 
   begin_recording(frame, frameSlot);
   begin_pipeline_frame();
-  gx::begin_frame_interpolation();
-  const bool followsInterpolatedFrames = temporal::active() && gx::staged_interpolated_frames() != 0;
+  gx::begin_frame_interpolation(presentation::blends_pictures());
+  const bool followsInterpolatedFrames = temporal::active() && presentation::usually_several_pictures();
   render_worker::enqueue_begin_frame(frame.frameId, [frameSlot, followsInterpolatedFrames] {
     constexpr wgpu::CommandEncoderDescriptor EncoderDescriptor{.label = "Redraw encoder"};
     g_framePackets[frameSlot].encoder = g_device.CreateCommandEncoder(&EncoderDescriptor);
@@ -820,47 +821,55 @@ void end_frame(EndFrameCallback callback) {
   }
   end_pipeline_frame();
   ++g_frameIndex;
-  // Interpolated copies are written into the mapped staging buffer, so this precedes the unmap.
-  gx::finalize_frame_interpolation();
+  frame.completeNanos = presentation::now_nanos();
+  frame.planned = callback && presentation::plan_pictures(frame.completeNanos, frame.pictures);
+  std::vector<float> weights;
+  weights.reserve(frame.pictures.size());
+  for (const auto& picture : frame.pictures) {
+    weights.push_back(picture.weight);
+  }
+  // Blended blocks are written into the mapped staging buffer, so this precedes the unmap.
+  gx::finalize_frame_interpolation(weights, frame.uniforms, g_resources.limits.minUniformBufferOffsetAlignment,
+                                   frame.blendedBlocks);
   if (temporal::active()) {
     gx::describe_scene_motion(frame.temporalFrame);
   }
-  const uint32_t interpolationSlots =
-      gx::has_interpolated_frame() && gx::frame_interpolation_replay_safe() ? gx::interpolated_frame_count() : 0;
 
   const size_t stagingSlot = frame.stagingBuffer;
-  if (temporal::state().generatedFrames != 0 && interpolationSlots == 0) {
+  if (temporal::state().generatedFrames != 0 && !frame.planned) {
     render_worker::enqueue_submit_scene(frameId, [frameSlot, stagingSlot] {
       unmap_staging_buffer(stagingSlot);
       temporal::submit_scene(g_framePackets[frameSlot]);
     });
   }
-  render_worker::enqueue_end_frame(frameId, [frameSlot, stagingSlot, interpolationSlots,
-                                             callback = std::move(callback)]() mutable {
+  render_worker::enqueue_end_frame(frameId, [frameSlot, stagingSlot, callback = std::move(callback)]() mutable {
     auto& packet = g_framePackets[frameSlot];
     unmap_staging_buffer(stagingSlot);
     auto encoder = std::move(packet.encoder);
     const auto stats = packet.stats;
     auto afterSubmitCallbacks = std::move(packet.afterSubmitCallbacks);
-    // Slots may be skipped, so the first one actually encoded uploads the staging data.
+    // Pictures may be skipped, so the first one actually encoded uploads the staging data.
     bool stagingCopied = false;
+    const size_t extraPictures = packet.pictures.empty() ? 0 : packet.pictures.size() - 1;
+    const size_t blendedDraws = extraPictures != 0 ? packet.blendedBlocks.size() / extraPictures : 0;
     const InterpolationReplay replay{
-        .slots = interpolationSlots,
+        .planned = packet.planned,
+        .pictures = packet.pictures,
         .encode =
-            [&packet, &stagingCopied, interpolationSlots](wgpu::CommandEncoder& cmd, uint32_t slot) {
+            [&packet, &stagingCopied, blendedDraws](wgpu::CommandEncoder& cmd, uint32_t index) {
               const bool first = !stagingCopied;
               if (first) {
                 detail::encode_full_staging_copy(cmd, packet);
                 stagingCopied = true;
               }
-              const float weight = static_cast<float>(slot + 1) / static_cast<float>(interpolationSlots + 1);
+              const float weight = packet.pictures[index].weight;
               temporal::begin_replay(weight);
               gx::g_drawsWithoutCopiesAreStill = !first;
-              gx::g_interpolationEncodeSlot = static_cast<int>(slot);
+              gx::g_blendedBlocks = std::span{packet.blendedBlocks}.subspan(index * blendedDraws, blendedDraws);
               for (const auto& op : packet.ops) {
                 detail::encode_replay_op(cmd, packet, op, weight);
               }
-              gx::g_interpolationEncodeSlot = -1;
+              gx::g_blendedBlocks = {};
               temporal::finish_replay(cmd, packet);
             },
         .frame = &packet,

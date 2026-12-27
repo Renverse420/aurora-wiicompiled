@@ -514,7 +514,7 @@ void encode_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const FrameOp& op)
     }
     break;
   case FrameOpType::JoinLayers:
-    temporal::encode_join(cmd, frame, 1.f);
+    temporal::encode_join(cmd, frame, -1.f);
     break;
   }
 }

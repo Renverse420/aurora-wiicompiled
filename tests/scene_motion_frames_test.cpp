@@ -63,7 +63,7 @@ protected:
   void TearDown() override {
     gfx::temporal::detail::g_state = {};
     // Forgets the frames of this test.
-    begin_frame_interpolation();
+    begin_frame_interpolation(false);
     finalize_frame_interpolation();
     gfx::detail::shutdown_recording();
   }
@@ -98,7 +98,7 @@ protected:
     m_frame = {};
     m_frame.storage = ByteBuffer{m_storage.data(), m_storage.size()};
     gfx::detail::begin_recording(m_frame, 0);
-    begin_frame_interpolation();
+    begin_frame_interpolation(false);
     Places places;
     for (int i = 0; i < CourseParts; ++i) {
       const float angle = static_cast<float>(i) * 0.7f;

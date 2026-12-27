@@ -90,13 +90,14 @@ void aurora_set_vblank_paced_presents(bool enabled);
 // Interpolation health: the per-frame fields describe the last frame, the counters accumulate
 // since it was configured.
 typedef struct {
+  // As set.
   uint32_t targetFps;
-  uint32_t targetSamples;
-  uint32_t activeSamples;
+  // Pictures shown of the last frame.
+  uint32_t pictures;
   uint32_t candidates;
   uint32_t matchable;
   uint32_t matches;
-  // Matched transforms the motion gate rejected; their draws repeat the end pose in every slot.
+  // Matched transforms the motion gate rejected; their draws repeat the end pose in every picture.
   uint32_t frozen;
   // Of those: moved past the teleport distance even after removing camera rotation, or turned more
   // than 90 degrees in one frame. The rest had malformed matrices (non-finite, or collapsed to a point).
@@ -105,20 +106,34 @@ typedef struct {
   // Matched transforms interpolated along the camera-rotation arc.
   uint32_t rotationCompensated;
   uint32_t eligible;
-  uint32_t replaySafe;
   uint64_t framesSealed;
   uint64_t framesLowMatch;
-  uint64_t framesReplayUnsafe;
-  uint64_t slotReductions;
-  uint64_t lateSealDrops;
+  // Frames the guest completed late.
+  uint64_t framesLate;
 } AuroraFrameInterpolationDiagnostics;
 
 void aurora_get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnostics* diagnostics);
 
-// Generates transform-interpolated perspective frames between consecutive 60 Hz logical frames.
-// Supported targets are 0 (off), 120, 180, 240, 300 and 360. Guest simulation and VI timing are unchanged.
+// Shows pictures between consecutive 60 Hz logical frames, with their transforms blended for the moment each one is
+// seen. `targetFps` is 0 (off), AURORA_INTERPOLATION_DISPLAY_RATE or the wanted rate from 61 to 1000. Guest simulation
+// and VI timing are unchanged.
+#define AURORA_INTERPOLATION_DISPLAY_RATE 1
 void aurora_set_frame_interpolation_fps(uint32_t targetFps);
 uint32_t aurora_get_frame_interpolation_fps();
+// Pictures per second this gives at the moment, 0 while the frames are shown as they are.
+uint32_t aurora_get_interpolated_picture_rate();
+typedef struct {
+  // From the completion of a frame until it is shown, on average.
+  float delayMs;
+  // What that has to allow for: preparing a frame's first picture, and the graphics card's work for a picture.
+  float preparationMs;
+  float pictureWorkMs;
+  // How often the playback had to wait for the game, since the start.
+  uint64_t stalls;
+  // Only every so manieth picture is made, because the computer cannot keep up with more. Usually 1.
+  uint32_t stride;
+} AuroraPictureTiming;
+void aurora_get_picture_timing(AuroraPictureTiming* timing);
 
 // NVIDIA DLSS, with Direct3D 12 and a GeForce RTX card. NVIDIA's libraries are no part of this project: they are used
 // when they lie in AuroraConfig::dlssPath or next to the program (nvngx_dlss.dll for Super Resolution, nvngx_dlssg.dll

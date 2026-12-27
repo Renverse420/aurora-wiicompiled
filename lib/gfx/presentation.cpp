@@ -1,7 +1,9 @@
 #include "presentation.hpp"
 
+#include "picture_clock.hpp"
 #include "render_worker.hpp"
 #include "resources.hpp"
+#include "temporal.hpp"
 #include "../gx/frame_interpolation.hpp"
 #include "../internal.hpp"
 #include "../window.hpp"
@@ -57,11 +59,20 @@ std::atomic_uint64_t g_skippedLateCount = 0;
 std::atomic_bool g_vblankPacedPresents = false;
 // Render worker only.
 uint64_t g_lastShownVblank = 0;
-VBlankGrid g_trackedGrid{};
-uint32_t g_trackedGridOutliers = 0;
-uint32_t g_trackedEpoch = 0;
+uint32_t g_workerEpoch = 0;
 // Bumped when pacing is switched and when the surface is (re)configured or released.
 std::atomic_uint32_t g_vblankPacingEpoch = 0;
+
+// display_vblank_grid(), filtered against single reports that are off.
+struct VBlankTracker {
+  VBlankGrid grid{};
+  uint32_t outliers = 0;
+  uint32_t epoch = 0;
+
+  std::optional<VBlankGrid> update() noexcept;
+};
+VBlankTracker g_workerVblanks;
+VBlankTracker g_producerVblanks;
 
 std::atomic_uint64_t g_scheduleBaseNanos = 0;
 std::atomic_uint64_t g_scheduleIntervalNanos = 0;
@@ -340,32 +351,26 @@ std::optional<VBlankGrid> display_vblank_grid() noexcept {
 #endif
 }
 
-void reset_vblank_tracking() noexcept {
-  g_trackedGrid = {};
-  g_trackedGridOutliers = 0;
-  g_lastShownVblank = 0;
-}
-
-std::optional<VBlankGrid> tracked_vblank_grid() noexcept {
+namespace {
+std::optional<VBlankGrid> VBlankTracker::update() noexcept {
   // Start over after a mode switch, a swapchain change or a missing report.
-  if (const uint32_t epoch = g_vblankPacingEpoch.load(std::memory_order_acquire); epoch != g_trackedEpoch) {
-    g_trackedEpoch = epoch;
-    reset_vblank_tracking();
+  if (const uint32_t current = g_vblankPacingEpoch.load(std::memory_order_acquire); current != epoch) {
+    *this = {.epoch = current};
   }
   const auto report = display_vblank_grid();
   if (!report) {
-    reset_vblank_tracking();
+    *this = {.epoch = epoch};
     return std::nullopt;
   }
   const auto period = static_cast<int64_t>(report->periodNanos);
-  const auto tracked = static_cast<int64_t>(g_trackedGrid.periodNanos);
+  const auto tracked = static_cast<int64_t>(grid.periodNanos);
   if (tracked == 0 || std::abs(period - tracked) * 100 > tracked) {
-    g_trackedGrid = *report;
-    g_trackedGridOutliers = 0;
-    return g_trackedGrid;
+    grid = *report;
+    outliers = 0;
+    return grid;
   }
   // Phase error of the report against the tracked grid, in (-period/2, period/2].
-  int64_t error = (static_cast<int64_t>(report->vblankNanos) - static_cast<int64_t>(g_trackedGrid.vblankNanos)) % period;
+  int64_t error = (static_cast<int64_t>(report->vblankNanos) - static_cast<int64_t>(grid.vblankNanos)) % period;
   if (error > period / 2) {
     error -= period;
   } else if (error <= -period / 2) {
@@ -373,15 +378,25 @@ std::optional<VBlankGrid> tracked_vblank_grid() noexcept {
   }
   if (std::abs(error) <= period / 16) {
     // Agrees: re-anchor on the report's vblank, keeping 7/8 of the tracked phase.
-    g_trackedGrid = {.vblankNanos = static_cast<uint64_t>(static_cast<int64_t>(report->vblankNanos) - error + error / 8),
-                     .periodNanos = report->periodNanos};
-    g_trackedGridOutliers = 0;
-  } else if (++g_trackedGridOutliers >= 60) {
+    grid = {.vblankNanos = static_cast<uint64_t>(static_cast<int64_t>(report->vblankNanos) - error + error / 8),
+            .periodNanos = report->periodNanos};
+    outliers = 0;
+  } else if (++outliers >= 60) {
     // A second of disagreement: the phase really moved (or the first report was the odd one).
-    g_trackedGrid = *report;
-    g_trackedGridOutliers = 0;
+    grid = *report;
+    outliers = 0;
   }
-  return g_trackedGrid;
+  return grid;
+}
+} // namespace
+
+std::optional<VBlankGrid> tracked_vblank_grid() noexcept {
+  const auto grid = g_workerVblanks.update();
+  if (!grid || g_workerEpoch != g_workerVblanks.epoch) {
+    g_workerEpoch = g_workerVblanks.epoch;
+    g_lastShownVblank = 0;
+  }
+  return grid;
 }
 
 void reset_vblank_pacing() noexcept { g_vblankPacingEpoch.fetch_add(1, std::memory_order_acq_rel); }
@@ -410,6 +425,252 @@ void note_vblank_present(const VBlankGrid& grid, uint64_t presentCallNanos) noex
 }
 
 bool producer_paced() noexcept { return g_producerPaced.load(std::memory_order_acquire); }
+
+namespace {
+// The longest of the last times something took. Written by the render worker.
+class LongestLately {
+public:
+  explicit LongestLately(uint64_t first) noexcept : m_longest{first} {}
+  void note(uint64_t nanos) noexcept {
+    // Longer ones are loading and shaders being compiled.
+    constexpr uint64_t Hitch = 14'000'000;
+    if (nanos > Hitch) {
+      return;
+    }
+    m_times[m_next] = nanos;
+    m_next = (m_next + 1) % m_times.size();
+    m_count = std::min(m_count + 1, m_times.size());
+    constexpr size_t Enough = 30;
+    if (m_count >= Enough) {
+      m_longest.store(*std::max_element(m_times.begin(), m_times.begin() + static_cast<ptrdiff_t>(m_count)),
+                      std::memory_order_relaxed);
+    }
+  }
+  [[nodiscard]] uint64_t nanos() const noexcept { return m_longest.load(std::memory_order_relaxed); }
+
+private:
+  std::array<uint64_t, 256> m_times{};
+  size_t m_count = 0;
+  size_t m_next = 0;
+  std::atomic_uint64_t m_longest;
+};
+// What the processor takes from a complete frame to the submitted commands of its first picture, and what the graphics
+// card takes for a picture.
+LongestLately g_preparation{2'000'000};
+LongestLately g_pictureWork{2'000'000};
+
+// Fewer pictures while the graphics card or the processor cannot keep up: only every second time of the display, or
+// every third. After a while more are tried again, less often each time that was in vain. Render worker, except for the
+// result.
+class PictureBudget {
+public:
+  void note(bool inTime) noexcept {
+    m_late += inTime ? 0 : 1;
+    if (++m_pictures < Window) {
+      return;
+    }
+    const bool overloaded = m_late * 100 > Window * MostLatePercent;
+    m_pictures = 0;
+    m_late = 0;
+    ++m_windows;
+    const uint32_t stride = m_stride.load(std::memory_order_relaxed);
+    if (overloaded) {
+      m_patience = m_trying ? std::min(m_patience * 2, LongestPatience) : FirstPatience;
+      m_trying = false;
+      m_windows = 0;
+      m_stride.store(std::min(stride + 1, LargestStride), std::memory_order_relaxed);
+    } else if (m_windows >= m_patience) {
+      // It holds. With fewer pictures than wanted, one step back.
+      m_windows = 0;
+      m_trying = stride > 1;
+      if (m_trying) {
+        m_stride.store(stride - 1, std::memory_order_relaxed);
+      } else {
+        m_patience = FirstPatience;
+      }
+    }
+  }
+  [[nodiscard]] uint32_t stride() const noexcept { return m_stride.load(std::memory_order_relaxed); }
+
+private:
+  static constexpr uint32_t Window = 120;
+  static constexpr uint32_t MostLatePercent = 20;
+  static constexpr uint32_t LargestStride = 4;
+  static constexpr uint32_t FirstPatience = 5;
+  static constexpr uint32_t LongestPatience = 80;
+  uint32_t m_pictures = 0;
+  uint32_t m_late = 0;
+  uint32_t m_windows = 0;
+  uint32_t m_patience = FirstPatience;
+  bool m_trying = false;
+  std::atomic_uint32_t m_stride = 1;
+};
+PictureBudget g_pictureBudget;
+
+// The last pictures given to the graphics card. Render worker, except for when it was done with them.
+struct SubmittedPicture {
+  uint64_t submitNanos = 0;
+  uint64_t latestNanos = 0;
+  std::atomic_uint64_t doneNanos = 0;
+};
+constexpr uint32_t SubmittedPictures = 16;
+std::array<SubmittedPicture, SubmittedPictures> g_submitted{};
+uint32_t g_submittedCount = 0;
+uint32_t g_finishedCount = 0;
+uint64_t g_lastDoneNanos = 0;
+
+// Looks at the pictures that are done, in order.
+void collect_finished_pictures() noexcept {
+  while (g_finishedCount != g_submittedCount) {
+    auto& picture = g_submitted[g_finishedCount % SubmittedPictures];
+    const uint64_t done = picture.doneNanos.load(std::memory_order_acquire);
+    if (done == 0) {
+      return;
+    }
+    g_pictureWork.note(done - std::min(std::max(picture.submitNanos, g_lastDoneNanos), done));
+    g_pictureBudget.note(done <= picture.latestNanos);
+    g_lastDoneNanos = done;
+    ++g_finishedCount;
+  }
+}
+
+PictureClock g_pictureClock;
+std::atomic<double> g_pictureDelay = 0.0;
+std::atomic_uint64_t g_pictureStalls = 0;
+
+struct PictureTimes {
+  DisplayGrid grid;
+  // How long before it is shown a picture has to be handed over at the latest, and at the earliest.
+  uint64_t latestLead = 0;
+  uint64_t earliestLead = 0;
+};
+
+// The wanted time between two pictures, 0 without frame interpolation. `stepNanos` is the time between two frames.
+uint64_t wanted_spacing(uint64_t stepNanos) noexcept {
+  const uint32_t target = gx::frame_interpolation_fps();
+  const uint64_t refresh = window::refresh_period_nanos();
+  if (target == 0 || stepNanos == 0) {
+    return 0;
+  }
+  if (target != gx::DisplayRate) {
+    return 1'000'000'000ull / target;
+  }
+  return refresh;
+}
+
+// At the display's own rate the frames can be shown as they are.
+bool is_frame_rate(uint64_t spacingNanos, uint64_t stepNanos) noexcept {
+  const uint64_t difference = spacingNanos > stepNanos ? spacingNanos - stepNanos : stepNanos - spacingNanos;
+  return difference * 100 < stepNanos * 2;
+}
+
+PictureTimes picture_times(uint64_t spacingNanos) noexcept {
+  const auto presentMode = webgpu::g_graphicsConfig.surfaceConfiguration.presentMode;
+  const bool blocking = presentMode == wgpu::PresentMode::Fifo || presentMode == wgpu::PresentMode::FifoRelaxed;
+  const uint64_t refresh = window::refresh_period_nanos();
+  // More pictures than the display shows would only be thrown away. Close to its rate its own is meant.
+  uint64_t spacing = spacingNanos;
+  if (refresh != 0 && spacing < refresh + refresh / 50 && presentMode != wgpu::PresentMode::Immediate) {
+    spacing = refresh;
+  }
+  spacing *= g_pictureBudget.stride();
+  if (presentMode != wgpu::PresentMode::Immediate) {
+    if (const auto vblanks = g_producerVblanks.update()) {
+      const uint64_t period = vblanks->periodNanos;
+      const uint64_t latch = vblank_latch_lead(period);
+      return {
+          .grid = {.periodNanos = period, .phaseNanos = vblanks->vblankNanos, .spacingNanos = std::max(spacing, period)},
+          .latestLead = latch + period / 10,
+          // Just after the display took the picture before, so that even a long delay does no harm.
+          .earliestLead = latch + period * 9 / 10,
+      };
+    }
+  }
+  if (blocking && refresh != 0) {
+    // Its rate is known, but not its phase.
+    return {.grid = {.periodNanos = refresh, .spacingNanos = std::max(spacing, refresh)}};
+  }
+  return {.grid = {.periodNanos = spacing, .spacingNanos = spacing, .free = true}};
+}
+} // namespace
+
+bool blends_pictures() noexcept {
+  const uint64_t step = g_nativeIntervalNanos.load(std::memory_order_relaxed);
+  const uint64_t spacing = wanted_spacing(step);
+  if (spacing == 0 || temporal::state().generatedFrames != 0) {
+    return false;
+  }
+  const uint64_t refresh = window::refresh_period_nanos();
+  // A display no faster than the game shows no more, but at another rate than the game's it needs its own moments.
+  return !is_frame_rate(refresh != 0 ? std::max(spacing, refresh) : spacing, step);
+}
+
+bool usually_several_pictures() noexcept {
+  const uint64_t step = g_nativeIntervalNanos.load(std::memory_order_relaxed);
+  const uint64_t spacing = std::max(wanted_spacing(step), window::refresh_period_nanos()) * g_pictureBudget.stride();
+  return blends_pictures() && spacing * 3 < step * 2;
+}
+
+bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures) {
+  pictures.clear();
+  const auto schedule = present_schedule();
+  if (schedule.baseNanos == 0 || schedule.intervalNanos == 0 || !blends_pictures()) {
+    // Black screens and the start have no rhythm.
+    g_pictureClock.reset();
+    g_pictureDelay.store(0.0, std::memory_order_relaxed);
+    return false;
+  }
+  const auto times = picture_times(wanted_spacing(schedule.intervalNanos));
+  const uint64_t ready = completeNanos + g_preparation.nanos() + g_pictureWork.nanos() + times.latestLead;
+  for (const auto& planned :
+       g_pictureClock.advance(completeNanos, ready, schedule.intervalNanos, times.grid)) {
+    pictures.push_back({
+        .showNanos = planned.showNanos,
+        .presentNanos = planned.showNanos - times.earliestLead,
+        .latestNanos = planned.showNanos - times.latestLead,
+        .weight = planned.weight,
+    });
+  }
+  g_pictureDelay.store(g_pictureClock.delay_nanos(), std::memory_order_relaxed);
+  g_pictureStalls.store(g_pictureClock.stalls(), std::memory_order_relaxed);
+  return true;
+}
+
+void report_preparation(uint64_t nanos) noexcept { g_preparation.note(nanos); }
+
+void report_skipped_picture() noexcept { g_pictureBudget.note(false); }
+
+uint32_t note_picture_submitted(uint64_t latestNanos) noexcept {
+  collect_finished_pictures();
+  if (g_submittedCount - g_finishedCount >= SubmittedPictures) {
+    // Never heard of again, as after a lost device.
+    ++g_finishedCount;
+  }
+  auto& picture = g_submitted[g_submittedCount % SubmittedPictures];
+  picture.submitNanos = now_nanos();
+  picture.latestNanos = latestNanos;
+  picture.doneNanos.store(0, std::memory_order_release);
+  return g_submittedCount++;
+}
+
+void note_picture_done(uint32_t number) noexcept {
+  g_submitted[number % SubmittedPictures].doneNanos.store(now_nanos(), std::memory_order_release);
+}
+
+bool is_picture_done(uint32_t number) noexcept {
+  // The graphics card's progress only shows when somebody asks.
+  webgpu::g_instance.ProcessEvents();
+  return g_submitted[number % SubmittedPictures].doneNanos.load(std::memory_order_acquire) != 0;
+}
+
+void wait_for_picture(uint32_t number, uint64_t deadlineNanos) noexcept {
+  constexpr uint64_t Look = 250'000;
+  constexpr uint64_t LastLook = 900'000;
+  while (now_nanos() + LastLook < deadlineNanos && !is_picture_done(number)) {
+    wait_until(now_nanos() + Look);
+  }
+  wait_until(deadlineNanos);
+}
 
 uint64_t now_nanos() noexcept {
   return static_cast<uint64_t>(
@@ -566,6 +827,32 @@ void aurora_set_guest_write_hooks(AuroraGuestWriteGenerationCallback generation,
 }
 
 void aurora_set_frame_interpolation_fps(uint32_t targetFps) { aurora::gx::set_frame_interpolation_fps(targetFps); }
+
+uint32_t aurora_get_interpolated_picture_rate() {
+  using namespace aurora::gfx::presentation;
+  constexpr uint64_t Second = 1'000'000'000;
+  if (!blends_pictures()) {
+    return 0;
+  }
+  const uint64_t refresh = aurora::window::refresh_period_nanos();
+  const uint64_t spacing = wanted_spacing(g_nativeIntervalNanos.load(std::memory_order_relaxed));
+  const uint64_t shown = std::max(spacing, refresh) * g_pictureBudget.stride();
+  return static_cast<uint32_t>((Second + shown / 2) / shown);
+}
+
+void aurora_get_picture_timing(AuroraPictureTiming* timing) {
+  using namespace aurora::gfx::presentation;
+  if (timing == nullptr) {
+    return;
+  }
+  *timing = {
+      .delayMs = static_cast<float>(g_pictureDelay.load(std::memory_order_relaxed) / 1e6),
+      .preparationMs = static_cast<float>(g_preparation.nanos()) / 1e6f,
+      .pictureWorkMs = static_cast<float>(g_pictureWork.nanos()) / 1e6f,
+      .stalls = g_pictureStalls.load(std::memory_order_relaxed),
+      .stride = g_pictureBudget.stride(),
+  };
+}
 
 uint32_t aurora_get_frame_interpolation_fps() { return aurora::gx::frame_interpolation_fps(); }
 

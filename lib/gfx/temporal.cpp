@@ -114,7 +114,11 @@ uint32_t s_jitterIndex = 0;
 Vec2<float> s_jitter;
 bool s_sceneHistory = false;
 bool s_generationHistory = false;
+// The moment the last picture of the scene shows: 0 is the frame before the one being encoded, 1 is that itself. Less
+// than 0 if the frame before was last shown before its end.
 float s_previousWeight = 0.f;
+// Whether the scene of the frame being encoded has not been drawn in any picture yet.
+bool s_firstPicture = true;
 // Where gx keeps the jitter of the frame itself.
 uint32_t s_jitterSlot = 0;
 // What the pictures being generated are made of.
@@ -717,15 +721,24 @@ void begin_encoding() {
   if (s.active) {
     s_jitterSlot = gx::set_scene_jitter(s_jitter, 0.f);
   }
-  s_previousWeight = 0.f;
+  s_previousWeight = std::max(s_previousWeight - 1.f, -1.f);
+  s_firstPicture = true;
 }
+
+namespace {
+// How much of the way from the previous frame to the moment `weight` the last picture had already made.
+float way_made(float weight) noexcept {
+  constexpr float SmallestWeight = 1e-3f;
+  return s_previousWeight / std::max(weight, SmallestWeight);
+}
+} // namespace
 
 void begin_replay(float weight) {
   const auto& s = state();
   if (s.upscaling) {
     s_jitter = jitter_offset(s_jitterIndex++, s.jitterPhases);
     // Motion reaches back to the previous rendered picture, but the last one DLSS saw may be a repetition in between.
-    gx::set_scene_jitter(s_jitter, s_previousWeight / weight);
+    gx::set_scene_jitter(s_jitter, way_made(weight));
   }
 }
 
@@ -741,12 +754,12 @@ void encode_join(wgpu::CommandEncoder& cmd, gfx::detail::FramePacket& packet, fl
     encode_picture(cmd, "DLSS scene color", s_resources.sceneColor,
                    {.pictureScaleX = toPicture.x, .pictureScaleY = toPicture.y}, s.scene.visible,
                    dlss::Texture::SceneColor);
-    const bool replay = replayWeight < 1.f;
     const dlss::SceneInfo info{.jitterX = s_jitter.x, .jitterY = s_jitter.y};
     const auto commands = cmd.Finish();
-    if (replay) {
-      evaluate_scene(commands, info, frame.reset && s_previousWeight == 0.f);
+    if (replayWeight >= 0.f) {
+      evaluate_scene(commands, info, frame.reset && s_firstPicture);
       s_previousWeight = replayWeight;
+      s_firstPicture = false;
     } else {
       // Encoded while the frame is still being recorded: its data is not ready to submit yet.
       frame.parts.push_back({.commands = commands, .info = info});
@@ -848,12 +861,17 @@ void finish_replay(wgpu::CommandEncoder& cmd, const gfx::detail::FramePacket& pa
 
 void submit_scene(gfx::detail::FramePacket& packet) {
   auto& frame = packet.temporalFrame;
+  // Only now is it known which moment the frame itself shows, and which one was shown last.
+  const float weight = packet.pictures.empty() ? 1.f : packet.pictures.back().weight;
   for (const auto& part : frame.parts) {
     if (s_previousWeight != 0.f) {
-      // Repetitions of this frame were shown first; only now is it known up to when.
-      gx::change_scene_jitter(s_jitterSlot, {part.info.jitterX, part.info.jitterY}, s_previousWeight);
+      gx::change_scene_jitter(s_jitterSlot, {part.info.jitterX, part.info.jitterY}, way_made(weight));
     }
-    evaluate_scene(part.commands, part.info, frame.reset && s_previousWeight == 0.f);
+    evaluate_scene(part.commands, part.info, frame.reset && s_firstPicture);
+    s_firstPicture = false;
+  }
+  if (!frame.parts.empty()) {
+    s_previousWeight = weight;
   }
   frame.parts.clear();
 }

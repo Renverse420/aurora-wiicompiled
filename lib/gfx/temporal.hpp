@@ -155,14 +155,14 @@ struct Frame {
 
 // The rest runs on the render worker.
 void begin_encoding();
-// Encodes the join. `replayWeight` is the point in time an interpolated repetition of the frame shows, 1 for the frame
-// itself.
+// Encodes the join. `replayWeight` is the moment a repetition of the frame shows, from 0 for the previous frame to 1 for
+// this one; negative for the frame itself, while it is still being recorded.
 void encode_join(wgpu::CommandEncoder& cmd, gfx::detail::FramePacket& frame, float replayWeight);
 // Frame Generation: repeats the copy of the finished picture as it was before the 2D layers, and notes how much these
 // cover of each pixel. DLSS sees the scene only; blended into its pictures, moving text would break up.
 void encode_copy_without_overlay(const wgpu::CommandEncoder& cmd, const tex_copy_conv::ConvRequest& request,
                                  const TextureHandle& destination);
-// `weight` as for encode_join.
+// `weight` is the moment the repetition shows.
 void begin_replay(float weight);
 // Submits a repetition encoded so far; `cmd` continues after it.
 void finish_replay(wgpu::CommandEncoder& cmd, const gfx::detail::FramePacket& frame);

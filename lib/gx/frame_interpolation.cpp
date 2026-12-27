@@ -35,7 +35,7 @@ std::atomic_uint32_t g_frameInterpolationFps{0};
 std::atomic_bool g_frameInterpolationRecording{false};
 } // namespace detail
 
-thread_local int g_interpolationEncodeSlot = -1;
+thread_local std::span<const uint32_t> g_blendedBlocks;
 
 namespace {
 static Module Log("aurora::gx::interp");
@@ -45,19 +45,17 @@ static Module Log("aurora::gx::interp");
 std::atomic_uint32_t s_diagCandidates{0};
 std::atomic_uint32_t s_diagMatchable{0};
 std::atomic_uint32_t s_diagMatches{0};
-// Matched draws whose pair the motion gate rejected, so every slot repeats their end pose.
+// Matched draws whose pair the motion gate rejected, so every picture repeats their end pose.
 std::atomic_uint32_t s_diagFrozen{0};
 std::atomic_uint32_t s_diagFrozenMoved{0};
 std::atomic_uint32_t s_diagFrozenTurned{0};
 // Matched draws interpolated along the camera-rotation arc.
 std::atomic_uint32_t s_diagArc{0};
 std::atomic_bool s_diagEligible{false};
-std::atomic_bool s_diagReplaySafe{true};
+std::atomic_uint32_t s_diagPictures{0};
 std::atomic_uint64_t s_diagFramesSealed{0};
 std::atomic_uint64_t s_diagFramesLowMatch{0};
-std::atomic_uint64_t s_diagFramesReplayUnsafe{0};
-std::atomic_uint64_t s_diagSlotReductions{0};
-std::atomic_uint64_t s_diagLateSealDrops{0};
+std::atomic_uint64_t s_diagFramesLate{0};
 // Persistent worker pool for the per-sample interpolation tasks. libc++ has no
 // parallel execution policies, so without it the seal loop runs serially. Leaked.
 class InterpolationWorkerPool {
@@ -193,17 +191,16 @@ struct Quaternion {
   float w = 1.0f;
 };
 
-struct PendingUniformInterpolation {
-  size_t currentTransformIndex = 0;
-  // A copy of the draw's uniform block, staged when the draw was recorded.
-  uint8_t* uniformData = nullptr;
-  size_t projectionOffset = 0;
-  size_t positionOffset = 0;
-  size_t normalOffset = 0;
-  size_t currentMatrix = 0;
-  uint32_t numerator = 0;
-  uint32_t denominator = 1;
-  bool indexedMatrices = false;
+// The uniform block of a recorded draw, number for number as in s_currentFrameTransforms.
+struct RecordedBlock {
+  // In s_blocks, and in the frame's staging.
+  uint32_t offset = 0;
+  uint32_t stagedOffset = 0;
+  uint32_t size = 0;
+  uint16_t projectionOffset = 0;
+  uint16_t positionOffset = 0;
+  uint16_t normalOffset = 0;
+  uint16_t currentMatrix = 0;
 };
 
 // The viewports behind the viewport identities of the frame being recorded, for DLSS.
@@ -244,18 +241,9 @@ void recycle_transform_entries(std::vector<FrameTransformEntry>& entries) noexce
   entries.clear();
 }
 
-// Whether the frame in s_previousFrameTransforms recorded any palette draw;
-// record_interpolation_draw uses it to decide whether staging can pay off.
-bool s_previousFrameHasIndexedMatrices = false;
-
 // Hands the frame that just sealed to the next frame's matching and returns
 // the retiring one's matrix blocks to the pool.
 void retire_frame_transforms() noexcept {
-  s_previousFrameHasIndexedMatrices =
-      std::any_of(s_currentFrameTransforms.begin(), s_currentFrameTransforms.end(),
-                  [](const FrameTransformEntry& entry) noexcept {
-                    return static_cast<bool>(entry.transform.indexedMatrices);
-                  });
   s_previousFrameTransforms.swap(s_currentFrameTransforms);
   recycle_transform_entries(s_currentFrameTransforms);
 }
@@ -277,35 +265,12 @@ uint32_t s_perspectiveCandidates = 0;
 // by definition, so counting them measured spawn churn instead of matcher health.
 uint32_t s_perspectiveMatchable = 0;
 uint32_t s_perspectiveMatches = 0;
-std::vector<PendingUniformInterpolation> s_pendingUniformInterpolations;
-std::atomic_bool s_hasInterpolatedFrame{false};
-std::atomic_bool s_frameInterpolationReplaySafe{true};
 uint32_t s_previousInterpolationFps = 0;
-
-// Adaptive slot count: the target moves at most one step per pacing window, while
-// s_activeInterpolationSamples is latched per frame and must not move mid-frame.
-std::atomic_uint32_t s_interpolationSampleTarget{0};
-std::atomic_uint32_t s_activeInterpolationSamples{0};
-
-// Set when the producer already overran its retrace budget; the next seal then skips
-// inserted slots for that one frame, which helps the late frame catch back up.
-std::atomic_bool s_dropInterpolationAtSeal{false};
-
-// Windowed backstop for sustained overload. The wide reduce/restore gap is the
-// hysteresis, so a scene that can sustain N slots settles there instead of flapping.
-std::atomic_uint32_t s_pacingWindowFrames{0};
-std::atomic_uint32_t s_pacingWindowMisses{0};
-constexpr uint32_t kPacingWindowFrames = 60; // ~1 second of guest frames
-constexpr uint32_t kPacingReducePercent = 75;
-constexpr uint32_t kPacingRestorePercent = 25;
-
-uint32_t maximum_interpolation_samples() noexcept {
-  const uint32_t targetFps = frame_interpolation_fps();
-  if (targetFps == 0) {
-    return 0;
-  }
-  return std::min(targetFps / 60 - 1, MaxInterpolatedFrames);
-}
+// The blocks of the frame being recorded, if pictures in between may be wanted of it. The frame's staging is
+// write-combined and very slow to read.
+bool s_blending = false;
+ByteBuffer s_blocks;
+std::vector<RecordedBlock> s_recordedBlocks;
 
 constexpr float kMinimumScale = 1.0e-5f;
 constexpr float kMaximumTranslationPerFrame = 1500.0f;
@@ -967,87 +932,31 @@ FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType geometr
 }
 
 void set_frame_interpolation_fps(uint32_t targetFps) noexcept {
-  if (targetFps != 120 && targetFps != 180 && targetFps != 240 && targetFps != 300 && targetFps != 360) {
+  if (targetFps != DisplayRate && targetFps < LowestInterpolationFps) {
     targetFps = 0;
   }
-  detail::g_frameInterpolationFps.store(targetFps, std::memory_order_release);
-  // Start at the configured quality; the controller only ever backs off from here.
-  s_interpolationSampleTarget.store(targetFps == 0 ? 0u : std::min(targetFps / 60 - 1, MaxInterpolatedFrames),
-                                    std::memory_order_release);
-  s_dropInterpolationAtSeal.store(false, std::memory_order_release);
-  s_pacingWindowFrames.store(0, std::memory_order_release);
-  s_pacingWindowMisses.store(0, std::memory_order_release);
+  detail::g_frameInterpolationFps.store(std::min(targetFps, HighestInterpolationFps), std::memory_order_release);
   // A reconfiguration starts a fresh diagnostic window.
   s_diagFramesSealed.store(0, std::memory_order_relaxed);
   s_diagFramesLowMatch.store(0, std::memory_order_relaxed);
-  s_diagFramesReplayUnsafe.store(0, std::memory_order_relaxed);
-  s_diagSlotReductions.store(0, std::memory_order_relaxed);
-  s_diagLateSealDrops.store(0, std::memory_order_relaxed);
+  s_diagFramesLate.store(0, std::memory_order_relaxed);
 }
 
 void report_producer_paced(bool paced) noexcept {
-  const uint32_t maximumSamples = maximum_interpolation_samples();
-  if (maximumSamples == 0) {
-    s_dropInterpolationAtSeal.store(false, std::memory_order_release);
-    s_pacingWindowFrames.store(0, std::memory_order_release);
-    s_pacingWindowMisses.store(0, std::memory_order_release);
-    s_interpolationSampleTarget.store(0, std::memory_order_release);
-    return;
+  if (!paced) {
+    s_diagFramesLate.fetch_add(1, std::memory_order_relaxed);
   }
-
-  // Per-frame decision, no streaks: a late frame seals without its inserted slots and
-  // the next one is back at full count. See s_dropInterpolationAtSeal.
-  s_dropInterpolationAtSeal.store(!paced, std::memory_order_release);
-
-  const uint32_t frames = s_pacingWindowFrames.load(std::memory_order_acquire) + 1;
-  const uint32_t misses =
-      s_pacingWindowMisses.load(std::memory_order_acquire) + (paced ? 0u : 1u);
-  if (frames < kPacingWindowFrames) {
-    s_pacingWindowFrames.store(frames, std::memory_order_release);
-    s_pacingWindowMisses.store(misses, std::memory_order_release);
-    return;
-  }
-  // Window complete: adjust the target one step at most, then start over. At
-  // one decision per window this cannot spam the log or flap within a second.
-  uint32_t target =
-      std::min(s_interpolationSampleTarget.load(std::memory_order_acquire), maximumSamples);
-  if (misses * 100u >= frames * kPacingReducePercent) {
-    if (target > 0) {
-      --target;
-      s_diagSlotReductions.fetch_add(1, std::memory_order_relaxed);
-      Log.info("interpolation slots reduced to {}: {}/{} frames overran their retrace budget",
-               target, misses, frames);
-    }
-  } else if (misses * 100u <= frames * kPacingRestorePercent) {
-    if (target < maximumSamples) {
-      ++target;
-      Log.info("interpolation slots restored to {}: {}/{} frames overran their retrace budget",
-               target, misses, frames);
-    }
-  }
-  s_interpolationSampleTarget.store(target, std::memory_order_release);
-  s_pacingWindowFrames.store(0, std::memory_order_release);
-  s_pacingWindowMisses.store(0, std::memory_order_release);
 }
 
-void begin_frame_interpolation() noexcept {
+void begin_frame_interpolation(bool blending) noexcept {
   const uint32_t targetFps = frame_interpolation_fps();
   if (targetFps != s_previousInterpolationFps) {
     recycle_transform_entries(s_previousFrameTransforms);
     s_previousInterpolationFps = targetFps;
   }
-  // The presenter drops every slot on a display no faster than the native frame rate, so such
-  // frames skip matching and staging altogether. DLSS needs the previous transforms in any case, and its own generated
-  // frames take the place of the slots.
-  const bool slots =
-      targetFps != 0 && aurora_display_shows_interpolation() && gfx::temporal::state().generatedFrames == 0;
-  detail::g_frameInterpolationRecording.store(slots || gfx::temporal::active(), std::memory_order_release);
-  // Latch the slot count for the frame starting here; see s_activeInterpolationSamples
-  // for why it cannot move again until the seal.
-  s_activeInterpolationSamples.store(
-      slots ? std::min(s_interpolationSampleTarget.load(std::memory_order_acquire), maximum_interpolation_samples())
-            : 0,
-      std::memory_order_release);
+  // DLSS needs the previous transforms in any case, and pictures it generates take the place of these.
+  s_blending = blending && targetFps != 0 && gfx::temporal::state().generatedFrames == 0;
+  detail::g_frameInterpolationRecording.store(s_blending || gfx::temporal::active(), std::memory_order_release);
   // Normally empty (finalize swapped and recycled); an aborted frame can leave
   // entries behind, whose matrix blocks go back to the pool here.
   recycle_transform_entries(s_currentFrameTransforms);
@@ -1062,13 +971,12 @@ void begin_frame_interpolation() noexcept {
   }
   clear_index_map_keep_nodes(s_currentTransformIndices, s_previousFrameTransforms.size());
   clear_index_map_keep_nodes(s_currentStableTransformIndices, s_previousFrameTransforms.size());
-  s_pendingUniformInterpolations.clear();
+  s_blocks.clear();
+  s_recordedBlocks.clear();
   s_viewAreas.clear();
   s_perspectiveCandidates = 0;
   s_perspectiveMatchable = 0;
   s_perspectiveMatches = 0;
-  s_hasInterpolatedFrame.store(false, std::memory_order_release);
-  s_frameInterpolationReplaySafe.store(true, std::memory_order_release);
 }
 
 namespace {
@@ -1265,6 +1173,110 @@ void write_scene_motion(const std::vector<size_t>& matches, const std::vector<in
     std::memcpy(entry.motionRows, rows.data(), sizeof(rows));
   }
 }
+
+// Whether a draw looks different anywhere between the two frames.
+bool moves(const FrameTransformSnapshot& current, const PreparedTransformInterpolation& prepared,
+           const std::vector<PreparedAffinePair>& pairs) noexcept {
+  if (prepared.previousProjectionEntry >= s_previousFrameTransforms.size()) {
+    return false;
+  }
+  const auto& previous = s_previousFrameTransforms[prepared.previousProjectionEntry].transform;
+  if (std::memcmp(&previous.projection, &current.projection, sizeof(current.projection)) != 0) {
+    return true;
+  }
+  const auto differs = [&](size_t pair) {
+    return pair != kNoPreparedPair && (!pairs[pair].identical || !pairs[pair + 1].identical);
+  };
+  return current.indexedMatrices ? std::ranges::any_of(prepared.indexedPairOffsets, differs)
+                                 : differs(prepared.nonIndexedPairOffset);
+}
+
+void write_blended_blocks(std::span<const float> weights, size_t extraPictures, bool changesFrame,
+                          const std::vector<PreparedTransformInterpolation>& preparedTransforms,
+                          const std::vector<PreparedAffinePair>& preparedPairs, ByteBuffer& uniforms, size_t alignment,
+                          std::vector<uint32_t>& copies) {
+  static std::vector<uint32_t> movingDraws;
+  movingDraws.clear();
+  const size_t draws = s_recordedBlocks.size();
+  copies.assign(draws * extraPictures, NoBlendedCopy);
+  for (size_t draw = 0; draw < draws; ++draw) {
+    const auto& current = s_currentFrameTransforms[draw].transform;
+    const auto& prepared = preparedTransforms[draw];
+    if ((current.indexedMatrices && !prepared.indexedValid) || !moves(current, prepared, preparedPairs)) {
+      continue;
+    }
+    const auto& block = s_recordedBlocks[draw];
+    const size_t begin = AURORA_ALIGN(uniforms.size(), alignment);
+    const size_t each = AURORA_ALIGN(size_t{block.size}, alignment);
+    // Whole blocks are bound, so the last one needs that much room after it. Without room the draw does not move in
+    // between.
+    const size_t end = begin + each * extraPictures;
+    if (extraPictures != 0) {
+      if (!uniforms.owned() && end + MaxUniformSize > uniforms.capacity()) {
+        continue;
+      }
+      uniforms.append_uninitialized(end - uniforms.size());
+      for (size_t picture = 0; picture < extraPictures; ++picture) {
+        copies[picture * draws + draw] = static_cast<uint32_t>(begin + picture * each);
+      }
+    }
+    movingDraws.push_back(static_cast<uint32_t>(draw));
+  }
+
+  const auto blend = [&](size_t index) {
+    const uint32_t draw = movingDraws[index];
+    const auto& block = s_recordedBlocks[draw];
+    const auto& current = s_currentFrameTransforms[draw].transform;
+    const auto& prepared = preparedTransforms[draw];
+    const auto& previous = s_previousFrameTransforms[prepared.previousProjectionEntry].transform;
+    const auto write_transforms = [&](uint8_t* memory, float weight) {
+      const auto projection = interpolate_projection(previous.projection, current.projection, weight);
+      std::memcpy(memory + block.projectionOffset, &projection, sizeof(projection));
+      const auto write_slot = [&](size_t slot, size_t pair) {
+        if (pair == kNoPreparedPair) {
+          return;
+        }
+        Mat3x4<float> position{};
+        Mat3x4<float> normal{};
+        evaluate_affine_pair(preparedPairs[pair], weight, position);
+        evaluate_affine_pair(preparedPairs[pair + 1], weight, normal);
+        std::memcpy(memory + block.positionOffset + slot * sizeof(position), &position, sizeof(position));
+        std::memcpy(memory + block.normalOffset + slot * sizeof(normal), &normal, sizeof(normal));
+      };
+      if (!current.indexedMatrices) {
+        write_slot(block.currentMatrix, prepared.nonIndexedPairOffset);
+        return;
+      }
+      for (size_t slot = 0; slot < MaxPnMtx; ++slot) {
+        if ((current.usedMatrixMask & (1u << slot)) != 0) {
+          write_slot(slot, prepared.indexedPairOffsets[slot]);
+        }
+      }
+    };
+    // Complete in ordinary memory first: the staging is written once and in order.
+    alignas(16) std::array<uint8_t, MaxUniformSize> scratch;
+    if (extraPictures != 0) {
+      std::memcpy(scratch.data(), s_blocks.data() + block.offset, block.size);
+    }
+    for (size_t picture = 0; picture < extraPictures; ++picture) {
+      write_transforms(scratch.data(), weights[picture]);
+      std::memcpy(uniforms.data() + copies[picture * draws + draw], scratch.data(), block.size);
+    }
+    if (changesFrame) {
+      write_transforms(uniforms.data() + block.stagedOffset, weights.back());
+    }
+  };
+  // A handful of draws costs more to schedule than to blend. The pool stands in for std::execution::par, which libc++
+  // does not provide at all.
+  constexpr size_t FewDraws = 64;
+  if (movingDraws.size() < FewDraws) {
+    for (size_t i = 0; i < movingDraws.size(); ++i) {
+      blend(i);
+    }
+  } else {
+    InterpolationWorkerPool::instance().run(movingDraws.size(), blend);
+  }
+}
 } // namespace
 
 void describe_scene_motion(gfx::temporal::Frame& frame) noexcept {
@@ -1301,19 +1313,20 @@ void describe_scene_motion(gfx::temporal::Frame& frame) noexcept {
 }
 
 void finalize_frame_interpolation() noexcept {
+  ByteBuffer uniforms;
+  std::vector<uint32_t> copies;
+  finalize_frame_interpolation({}, uniforms, 1, copies);
+}
+
+void finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& uniforms, size_t alignment,
+                                  std::vector<uint32_t>& copies) noexcept {
   s_views.clear();
-  // A frame reported late seals without inserted slots, so the encode phase renders
-  // the native frame only. Its transforms still seed the next frame's matching.
-  const bool late = s_dropInterpolationAtSeal.exchange(false, std::memory_order_acq_rel);
-  if (late) {
-    s_diagLateSealDrops.fetch_add(1, std::memory_order_relaxed);
-    s_pendingUniformInterpolations.clear();
-    if (!gfx::temporal::active()) {
-      s_hasInterpolatedFrame.store(false, std::memory_order_release);
-      retire_frame_transforms();
-      return;
-    }
-  }
+  copies.clear();
+  // A picture this close to the end of the frame is the frame.
+  constexpr float EndWeight = 0.998f;
+  const size_t extraPictures = weights.empty() ? 0 : weights.size() - 1;
+  const bool changesFrame = !weights.empty() && weights.back() < EndWeight;
+  const bool blending = s_blending && (extraPictures != 0 || changesFrame);
   // Below this bound a direct all-pairs build is cheaper than setting up the
   // spatial grid; the produced edge set is identical either way.
   constexpr size_t kAllPairsEdgeLimit = 1024;
@@ -1616,20 +1629,16 @@ void finalize_frame_interpolation() noexcept {
   // low-match territory where inserted slots mostly duplicate draws.
   {
     constexpr uint32_t kLowMatchPercent = 55;
-    const bool replaySafe = frame_interpolation_replay_safe();
     s_diagCandidates.store(s_perspectiveCandidates, std::memory_order_relaxed);
     s_diagMatchable.store(s_perspectiveMatchable, std::memory_order_relaxed);
     s_diagMatches.store(s_perspectiveMatches, std::memory_order_relaxed);
     s_diagEligible.store(eligible, std::memory_order_relaxed);
-    s_diagReplaySafe.store(replaySafe, std::memory_order_relaxed);
+    s_diagPictures.store(static_cast<uint32_t>(weights.size()), std::memory_order_relaxed);
     if (eligible) {
       s_diagFramesSealed.fetch_add(1, std::memory_order_relaxed);
       if (s_perspectiveMatchable != 0 &&
           s_perspectiveMatches * 100 < s_perspectiveMatchable * kLowMatchPercent) {
         s_diagFramesLowMatch.fetch_add(1, std::memory_order_relaxed);
-      }
-      if (!replaySafe) {
-        s_diagFramesReplayUnsafe.fetch_add(1, std::memory_order_relaxed);
       }
     }
   }
@@ -1666,9 +1675,8 @@ void finalize_frame_interpolation() noexcept {
     // Prepare each matched pair once: every sample of a draw shares the same
     // previous/current matrices. A flat vector keeps the sample tasks parallel.
     std::vector<PreparedTransformInterpolation> preparedTransforms(s_currentFrameTransforms.size());
-    std::vector<uint8_t> preparedTransformState(s_currentFrameTransforms.size(), 0);
     std::vector<PreparedAffinePair> preparedPairs;
-    preparedPairs.reserve(s_pendingUniformInterpolations.size() * 2);
+    preparedPairs.reserve(blending ? s_currentFrameTransforms.size() * 2 : 0);
 
     uint32_t frozenPairs = 0;
     uint32_t frozenMoved = 0;
@@ -1800,17 +1808,11 @@ void finalize_frame_interpolation() noexcept {
       write_scene_motion(currentToPrevious, paletteDrawIndex, resolvedSlots);
     }
 
-    for (const auto& task : s_pendingUniformInterpolations) {
-      if (task.currentTransformIndex >= preparedTransformState.size() ||
-          preparedTransformState[task.currentTransformIndex] != 0) {
-        continue;
-      }
-      preparedTransformState[task.currentTransformIndex] = 1;
-
-      const auto& current = s_currentFrameTransforms[task.currentTransformIndex].transform;
-      auto& prepared = preparedTransforms[task.currentTransformIndex];
-      if (task.indexedMatrices) {
-        const int32_t palette = paletteDrawIndex[task.currentTransformIndex];
+    for (size_t draw = 0; blending && draw < s_currentFrameTransforms.size(); ++draw) {
+      const auto& current = s_currentFrameTransforms[draw].transform;
+      auto& prepared = preparedTransforms[draw];
+      if (current.indexedMatrices) {
+        const int32_t palette = paletteDrawIndex[draw];
         if (palette < 0) {
           continue;
         }
@@ -1838,7 +1840,7 @@ void finalize_frame_interpolation() noexcept {
         }
         prepared.indexedValid = allSlotsValid;
       } else {
-        const size_t previousTransformIndex = currentToPrevious[task.currentTransformIndex];
+        const size_t previousTransformIndex = currentToPrevious[draw];
         if (previousTransformIndex >= s_previousFrameTransforms.size()) {
           continue;
         }
@@ -1967,71 +1969,11 @@ void finalize_frame_interpolation() noexcept {
     s_diagFrozenTurned.store(frozenTurned, std::memory_order_relaxed);
     s_diagArc.store(arcPairs, std::memory_order_relaxed);
 
-    const auto interpolatePendingUniform = [&](const auto& task) {
-      if (task.currentTransformIndex >= s_currentFrameTransforms.size()) {
-        return;
-      }
-
-      const auto& current = s_currentFrameTransforms[task.currentTransformIndex].transform;
-      const auto& prepared = preparedTransforms[task.currentTransformIndex];
-      if (task.indexedMatrices && !prepared.indexedValid) {
-        return;
-      }
-      // The projection comes from whichever previous entry supplied the transforms, which
-      // for a borrowed palette is a sibling's partner.
-      const size_t previousTransformIndex = prepared.previousProjectionEntry;
-      if (previousTransformIndex >= s_previousFrameTransforms.size()) {
-        return;
-      }
-      const auto& previous = s_previousFrameTransforms[previousTransformIndex].transform;
-      const float weight =
-          static_cast<float>(task.numerator) / static_cast<float>(task.denominator);
-      const auto interpolatedProjection =
-          interpolate_projection(previous.projection, current.projection, weight);
-      std::memcpy(task.uniformData + task.projectionOffset, &interpolatedProjection,
-                  sizeof(interpolatedProjection));
-
-      const auto interpolateMatrixSlot = [&](size_t currentIndex, size_t pairOffset) {
-        if (pairOffset == kNoPreparedPair) {
-          return;
-        }
-        Mat3x4<float> interpolatedPosition{};
-        Mat3x4<float> interpolatedNormal{};
-        evaluate_affine_pair(preparedPairs[pairOffset], weight, interpolatedPosition);
-        evaluate_affine_pair(preparedPairs[pairOffset + 1], weight, interpolatedNormal);
-        std::memcpy(task.uniformData + task.positionOffset + currentIndex * sizeof(Mat3x4<float>),
-                    &interpolatedPosition, sizeof(interpolatedPosition));
-        std::memcpy(task.uniformData + task.normalOffset + currentIndex * sizeof(Mat3x4<float>),
-                    &interpolatedNormal, sizeof(interpolatedNormal));
-      };
-      if (task.indexedMatrices) {
-        if (!current.indexedMatrices) {
-          return;
-        }
-        for (size_t currentIndex = 0; currentIndex < MaxPnMtx; ++currentIndex) {
-          if ((current.usedMatrixMask & (1u << currentIndex)) == 0) {
-            continue;
-          }
-          interpolateMatrixSlot(currentIndex, prepared.indexedPairOffsets[currentIndex]);
-        }
-      } else {
-        interpolateMatrixSlot(task.currentMatrix, prepared.nonIndexedPairOffset);
-      }
-    };
-    // A handful of tasks costs more to schedule than to run. The pool stands in for
-    // std::execution::par, which libc++ does not provide at all.
-    constexpr size_t kMinimumParallelInterpolationTasks = 64;
-    if (s_pendingUniformInterpolations.size() < kMinimumParallelInterpolationTasks) {
-      std::for_each(s_pendingUniformInterpolations.begin(), s_pendingUniformInterpolations.end(),
-                    interpolatePendingUniform);
-    } else {
-      InterpolationWorkerPool::instance().run(
-          s_pendingUniformInterpolations.size(),
-          [&](size_t index) { interpolatePendingUniform(s_pendingUniformInterpolations[index]); });
+    if (blending) {
+      write_blended_blocks(weights, extraPictures, changesFrame, preparedTransforms, preparedPairs, uniforms, alignment,
+                           copies);
     }
   }
-  s_hasInterpolatedFrame.store(eligible && !late, std::memory_order_release);
-  s_pendingUniformInterpolations.clear();
   // The index maps are emptied node-preservingly by the next
   // begin_frame_interpolation.
   retire_frame_transforms();
@@ -2039,9 +1981,7 @@ void finalize_frame_interpolation() noexcept {
 
 void get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnostics& diagnostics) noexcept {
   diagnostics.targetFps = frame_interpolation_fps();
-  diagnostics.targetSamples = std::min(s_interpolationSampleTarget.load(std::memory_order_acquire),
-                                       maximum_interpolation_samples());
-  diagnostics.activeSamples = s_activeInterpolationSamples.load(std::memory_order_acquire);
+  diagnostics.pictures = s_diagPictures.load(std::memory_order_relaxed);
   diagnostics.candidates = s_diagCandidates.load(std::memory_order_relaxed);
   diagnostics.matchable = s_diagMatchable.load(std::memory_order_relaxed);
   diagnostics.matches = s_diagMatches.load(std::memory_order_relaxed);
@@ -2050,47 +1990,9 @@ void get_frame_interpolation_diagnostics(AuroraFrameInterpolationDiagnostics& di
   diagnostics.frozenTurned = s_diagFrozenTurned.load(std::memory_order_relaxed);
   diagnostics.rotationCompensated = s_diagArc.load(std::memory_order_relaxed);
   diagnostics.eligible = s_diagEligible.load(std::memory_order_relaxed) ? 1 : 0;
-  diagnostics.replaySafe = s_diagReplaySafe.load(std::memory_order_relaxed) ? 1 : 0;
   diagnostics.framesSealed = s_diagFramesSealed.load(std::memory_order_relaxed);
   diagnostics.framesLowMatch = s_diagFramesLowMatch.load(std::memory_order_relaxed);
-  diagnostics.framesReplayUnsafe = s_diagFramesReplayUnsafe.load(std::memory_order_relaxed);
-  diagnostics.slotReductions = s_diagSlotReductions.load(std::memory_order_relaxed);
-  diagnostics.lateSealDrops = s_diagLateSealDrops.load(std::memory_order_relaxed);
-}
-
-bool has_interpolated_frame() noexcept {
-  return s_hasInterpolatedFrame.load(std::memory_order_acquire);
-}
-
-uint32_t interpolated_frame_count() noexcept {
-  if (!has_interpolated_frame()) {
-    return 0;
-  }
-  // The count latched when this frame began recording, not the configured maximum:
-  // build_uniform staged exactly this many ranges for every draw.
-  return s_activeInterpolationSamples.load(std::memory_order_acquire);
-}
-
-uint32_t staged_interpolated_frames() noexcept { return s_activeInterpolationSamples.load(std::memory_order_acquire); }
-
-void drop_pending_frame_interpolation_uniforms() noexcept {
-  // Pending tasks hold raw pointers into the mapped uniform staging range, so anything
-  // that unmaps or rotates that buffer first has to drop the tasks.
-  s_pendingUniformInterpolations.clear();
-  for (auto& entry : s_currentFrameTransforms) {
-    entry.motionRows = nullptr;
-  }
-}
-
-void mark_frame_interpolation_replay_unsafe() noexcept {
-  s_frameInterpolationReplaySafe.store(false, std::memory_order_release);
-  // Marking the frame unsafe rotates the staging buffer mid-frame, and the seal then
-  // duplicates slots instead of replaying, so drop the copies staged so far.
-  drop_pending_frame_interpolation_uniforms();
-}
-
-bool frame_interpolation_replay_safe() noexcept {
-  return s_frameInterpolationReplaySafe.load(std::memory_order_acquire);
+  diagnostics.framesLate = s_diagFramesLate.load(std::memory_order_relaxed);
 }
 
 std::optional<uint32_t> stage_motion_rows(bool solid) noexcept {
@@ -2140,10 +2042,9 @@ void extend_interpolation_draw(uint16_t usedPnMtxMask, uint32_t vertices) noexce
   snapshot.usedMatrixMask |= addedSlots;
 }
 
-std::array<gfx::Range, MaxInterpolatedFrames>
-record_interpolation_draw(const FrameInterpolationDrawIdentity& drawIdentity, const Mat4x4<float>& projection,
-                          uint16_t usedPnMtxMask, const InterpolatedUniformLayout& uniformLayout,
-                          uint32_t vertices) noexcept {
+uint32_t record_interpolation_draw(const FrameInterpolationDrawIdentity& drawIdentity, const Mat4x4<float>& projection,
+                                   uint16_t usedPnMtxMask, const InterpolatedUniformLayout& uniformLayout,
+                                   uint32_t vertices) noexcept {
   // Split-screen cameras can draw identical meshes in unrelated view spaces.
   // Scope exact, material-only and sibling-palette history to the guest viewport.
   // Logical coordinates keep render-scale changes out of the camera identity.
@@ -2189,46 +2090,25 @@ record_interpolation_draw(const FrameInterpolationDrawIdentity& drawIdentity, co
   const HashType stableIdentity = stable_identity(identity);
   s_currentStableTransformIndices[stableIdentity].push_back(currentTransformIndex);
 
-  std::array<gfx::Range, MaxInterpolatedFrames> interpolatedRanges{};
   ++s_perspectiveCandidates;
   const auto exactPrevious = s_previousTransformIndices.find(identity.combined);
   const auto stablePrevious = s_previousStableTransformIndices.find(stableIdentity);
-  const bool hasPreviousPartner =
-      (exactPrevious != s_previousTransformIndices.end() && !exactPrevious->second.empty()) ||
-      (stablePrevious != s_previousStableTransformIndices.end() && !stablePrevious->second.empty());
-  if (hasPreviousPartner) {
+  if ((exactPrevious != s_previousTransformIndices.end() && !exactPrevious->second.empty()) ||
+      (stablePrevious != s_previousStableTransformIndices.end() && !stablePrevious->second.empty())) {
     ++s_perspectiveMatchable;
   }
-  // A skinned draw with no identity partner can still borrow sibling transforms at
-  // seal time, so stage copies whenever the previous frame held any palette.
-  const bool stageInterpolation =
-      hasPreviousPartner ||
-      (uniformLayout.indexedMatrices && s_previousFrameHasIndexedMatrices);
-  // A frame already split by a submitted prefix duplicates its slots instead of
-  // replaying, so staging copies for the resumed suffix would only waste space.
-  // Interpolated copies multiply uniform usage; past the staging budget the draw just presents uninterpolated.
-  constexpr size_t UniformReserve = 2u << 20;
-  const uint32_t sampleCount = s_activeInterpolationSamples.load(std::memory_order_acquire);
-  if (frame_interpolation_replay_safe() && stageInterpolation &&
-      gfx::uniform_space_available(uniformLayout.uniformSize, sampleCount, UniformReserve)) {
-    for (uint32_t sample = 0; sample < sampleCount; ++sample) {
-      auto [interpolatedBuffer, interpolatedRange] = gfx::map_uniform(uniformLayout.uniformSize);
-      // Seeded now, from memory that is cheap to read; the seal only rewrites the transforms.
-      std::memcpy(interpolatedBuffer.data(), uniformLayout.sourceUniformData, uniformLayout.uniformSize);
-      s_pendingUniformInterpolations.push_back({
-          .currentTransformIndex = currentTransformIndex,
-          .uniformData = interpolatedBuffer.data(),
-          .projectionOffset = uniformLayout.projectionOffset,
-          .positionOffset = uniformLayout.positionOffset,
-          .normalOffset = uniformLayout.normalOffset,
-          .currentMatrix = uniformLayout.currentMatrix,
-          .numerator = sample + 1,
-          .denominator = sampleCount + 1,
-          .indexedMatrices = uniformLayout.indexedMatrices,
-      });
-      interpolatedRanges[sample] = interpolatedRange;
-    }
+  if (s_blending) {
+    s_recordedBlocks.push_back({
+        .offset = static_cast<uint32_t>(s_blocks.size()),
+        .stagedOffset = uniformLayout.stagedOffset,
+        .size = static_cast<uint32_t>(uniformLayout.uniformSize),
+        .projectionOffset = static_cast<uint16_t>(uniformLayout.projectionOffset),
+        .positionOffset = static_cast<uint16_t>(uniformLayout.positionOffset),
+        .normalOffset = static_cast<uint16_t>(uniformLayout.normalOffset),
+        .currentMatrix = static_cast<uint16_t>(uniformLayout.currentMatrix),
+    });
+    s_blocks.append(uniformLayout.sourceUniformData, uniformLayout.uniformSize);
   }
-  return interpolatedRanges;
+  return static_cast<uint32_t>(currentTransformIndex);
 }
 } // namespace aurora::gx

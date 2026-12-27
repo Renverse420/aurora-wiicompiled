@@ -5,6 +5,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <vector>
+
+namespace aurora::gfx {
+struct BlendedPicture;
+}
 
 namespace aurora::gfx::presentation {
 // Records a successful surface present. `duplicated` marks a present that repeated the previous
@@ -63,6 +68,24 @@ uint64_t last_shown_vblank() noexcept;
 void note_vblank_present(const VBlankGrid& grid, uint64_t presentCallNanos) noexcept;
 // Whether the display refreshes fast enough to show frames between native frames `intervalNanos` apart.
 bool display_shows_interpolation(uint64_t intervalNanos) noexcept;
+
+// Frame interpolation. These are for the frame producer.
+// Whether pictures that blend two frames are to be shown, and usually more than one for each frame.
+bool blends_pictures() noexcept;
+bool usually_several_pictures() noexcept;
+// The pictures to show of the frame that is complete now. False if frame interpolation does not decide that.
+bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures);
+// And these for the render worker: how long the first picture of a frame took to prepare, and pictures that were left
+// out because it was too late for them.
+void report_preparation(uint64_t nanos) noexcept;
+void report_skipped_picture() noexcept;
+// Follows the graphics card: a picture's commands have been submitted, and should be done by `latestNanos`. Returns a
+// number for note_picture_done, which may be called on any thread.
+uint32_t note_picture_submitted(uint64_t latestNanos) noexcept;
+void note_picture_done(uint32_t number) noexcept;
+bool is_picture_done(uint32_t number) noexcept;
+// Waits like wait_until, and looks after the graphics card meanwhile.
+void wait_for_picture(uint32_t number, uint64_t deadlineNanos) noexcept;
 
 // steady_clock time in nanoseconds, the clock present schedules are expressed in.
 uint64_t now_nanos() noexcept;

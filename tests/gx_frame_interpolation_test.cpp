@@ -5,9 +5,9 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <cstring>
-#include <deque>
 #include <vector>
 
 // --- Renderer symbols frame_interpolation.cpp reaches for ---
@@ -21,23 +21,11 @@ auto fmt::formatter<AuroraLogLevel>::format(AuroraLogLevel level, format_context
   return fmt::format_to(ctx.out(), "{}", static_cast<int>(level));
 }
 
-bool aurora_display_shows_interpolation() { return true; }
-
 namespace aurora::gx {
 GXState g_gxState{};
 } // namespace aurora::gx
 
-namespace {
-std::deque<std::vector<uint8_t>> g_mappedUniforms;
-} // namespace
-
 namespace aurora::gfx {
-std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {
-  auto& block = g_mappedUniforms.emplace_back(length);
-  return {std::span{block}, Range{static_cast<uint32_t>(g_mappedUniforms.size() - 1),
-                                  static_cast<uint32_t>(length)}};
-}
-bool uniform_space_available(size_t, size_t, size_t) noexcept { return true; }
 std::pair<std::span<uint8_t>, Range> map_storage(size_t) { return {}; }
 namespace temporal::detail {
 State g_state;
@@ -85,12 +73,11 @@ protected:
   }
   void TearDown() override { set_frame_interpolation_fps(0); }
 
-  // Records a frame and returns, per draw, the uniform copy staged for the inserted slot
-  // (empty when the draw had nothing to interpolate from).
-  std::vector<const uint8_t*> run_frame(const std::vector<Draw>& draws) {
-    g_mappedUniforms.clear();
-    begin_frame_interpolation();
-    std::vector<const uint8_t*> staged;
+  // Records a frame that is shown at `weights` and returns, per draw, the block its first picture is drawn with.
+  std::vector<const uint8_t*> run_frame(const std::vector<Draw>& draws, std::vector<float> weights = {0.5f, 1.f}) {
+    m_uniforms.clear();
+    m_own.clear();
+    begin_frame_interpolation(true);
     for (const Draw& draw : draws) {
       const bool indexed = draw.palette || draw.slots.size() > 1;
       std::vector<uint8_t> uniform(kUniformSize);
@@ -106,22 +93,39 @@ protected:
         mask |= 1u << slot;
       }
       g_gxState.currentPnMtx = 0;
-      const auto ranges = record_interpolation_draw(
+      m_own.push_back(static_cast<uint32_t>(m_uniforms.size()));
+      m_uniforms.append(uniform.data(), uniform.size());
+      const uint32_t number = record_interpolation_draw(
           make_interpolation_draw_identity(draw.geometry, 7, draw.texture, indexed ? 3 : 0), draw.projection, mask,
           InterpolatedUniformLayout{
               .sourceUniformData = uniform.data(),
               .uniformSize = kUniformSize,
+              .stagedOffset = m_own.back(),
               .projectionOffset = kProjectionOffset,
               .positionOffset = kPositionOffset,
               .normalOffset = kNormalOffset,
               .indexedMatrices = indexed,
           },
           3);
-      staged.push_back(ranges[0].size != 0 ? g_mappedUniforms[ranges[0].offset].data() : nullptr);
+      EXPECT_EQ(number + 1, m_own.size());
     }
-    finalize_frame_interpolation();
+    finalize_frame_interpolation(weights, m_uniforms, 256, m_copies);
+    std::vector<const uint8_t*> staged;
+    for (size_t draw = 0; draw < draws.size(); ++draw) {
+      staged.push_back(block(draw, 0, weights.size()));
+    }
     return staged;
   }
+
+  // The block a draw has in a picture: a copy of its own, or the frame's.
+  const uint8_t* block(size_t draw, size_t picture, size_t pictures) const {
+    const uint32_t copy = picture + 1 < pictures ? m_copies[picture * m_own.size() + draw] : NoBlendedCopy;
+    return m_uniforms.data() + (copy != NoBlendedCopy ? copy : m_own[draw]);
+  }
+
+  ByteBuffer m_uniforms;
+  std::vector<uint32_t> m_own;
+  std::vector<uint32_t> m_copies;
 };
 
 Mat3x4<float> staged_position(const uint8_t* uniform, size_t slot = 0) {
@@ -141,6 +145,35 @@ TEST_F(FrameInterpolationTest, AnimatedTextureKeepsDrawHistory) {
   const auto staged = run_frame({{.texture = 11, .slots = {translation(100.f, 0.f, -500.f)}}});
   ASSERT_NE(staged[0], nullptr);
   EXPECT_NEAR(staged_position(staged[0]).m0.w(), 50.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, EveryPictureShowsItsOwnMoment) {
+  // As on a 165 Hz display: three pictures, the last of which is the frame itself before its end.
+  run_frame({{.slots = {translation(0.f, 0.f, -500.f)}}});
+  run_frame({{.slots = {translation(100.f, 0.f, -500.f)}}}, {0.1f, 0.45f, 0.82f});
+  EXPECT_NEAR(staged_position(block(0, 0, 3)).m0.w(), 10.f, 1e-3f);
+  EXPECT_NEAR(staged_position(block(0, 1, 3)).m0.w(), 45.f, 1e-3f);
+  EXPECT_NEAR(staged_position(block(0, 2, 3)).m0.w(), 82.f, 1e-3f);
+  // The next frame starts from where the object was, not from what was shown.
+  run_frame({{.slots = {translation(200.f, 0.f, -500.f)}}}, {0.5f});
+  EXPECT_NEAR(staged_position(block(0, 0, 1)).m0.w(), 150.f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, WhatDoesNotMoveNeedsNoCopy) {
+  const Draw still{.slots = {translation(5.f, 6.f, -500.f)}};
+  run_frame({still, {.geometry = 2, .slots = {translation(0.f, 0.f, -500.f)}}});
+  run_frame({still, {.geometry = 2, .slots = {translation(10.f, 0.f, -500.f)}}});
+  EXPECT_EQ(m_copies[0], NoBlendedCopy);
+  EXPECT_NE(m_copies[1], NoBlendedCopy);
+}
+
+TEST_F(FrameInterpolationTest, AFrameThatIsNotShownStillCounts) {
+  // A display slower than the game.
+  run_frame({{.slots = {translation(0.f, 0.f, -500.f)}}});
+  run_frame({{.slots = {translation(100.f, 0.f, -500.f)}}}, {});
+  EXPECT_NEAR(staged_position(m_uniforms.data() + m_own[0]).m0.w(), 100.f, 1e-3f);
+  run_frame({{.slots = {translation(200.f, 0.f, -500.f)}}}, {0.25f});
+  EXPECT_NEAR(staged_position(block(0, 0, 1)).m0.w(), 125.f, 1e-3f);
 }
 
 TEST_F(FrameInterpolationTest, SwappedTexturesStayOnTheirOwnInstance) {

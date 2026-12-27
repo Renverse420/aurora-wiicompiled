@@ -143,7 +143,7 @@ struct DrawCache {
   bool hasFogRange = false;
   GXVtxFmt lastDrawFmt = GX_MAX_VTXFMT;
   // Frame interpolation state of the cached uniform block.
-  uint32_t interpUniformBase = UINT32_MAX;
+  uint32_t blendedDraw = UINT32_MAX;
   u32 interpCurrentMatrix = 0;
   bool interpRecorded = false;
   // DLSS: the rows that lead the block's vertices into the previous picture.
@@ -728,7 +728,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     cache.uniformRange = recordInterpolation ? build_uniform(cache.shaderInfo, sInterpolationUniform)
                                              : build_uniform(cache.shaderInfo);
     state.dirty &= ~DirtyUniform;
-    cache.interpUniformBase = UINT32_MAX;
+    cache.blendedDraw = UINT32_MAX;
     cache.interpRecorded = false;
     cache.motionRows.reset();
     if (recordInterpolation) {
@@ -741,7 +741,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
 
       const HashType drawShape = static_cast<HashType>(vtxCount) | (static_cast<HashType>(prim) << 16) |
                                  (static_cast<HashType>(fmt) << 24);
-      const auto ranges = record_interpolation_draw(
+      cache.blendedDraw = record_interpolation_draw(
           make_interpolation_draw_identity(draw_geometry_signature(vertices, vtxCount, vtxStride),
                                            xxh3_hash(cache.pipelineRef, drawShape),
                                            xxh3_hash(cache.bindGroups.textureBindGroup),
@@ -750,6 +750,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
           InterpolatedUniformLayout{
               .sourceUniformData = uniformData,
               .uniformSize = cache.uniformRange.size,
+              .stagedOffset = cache.uniformRange.offset,
               .projectionOffset = projectionOffset,
               .positionOffset = positionOffset,
               .normalOffset = normalOffset,
@@ -757,9 +758,6 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
               .indexedMatrices = indexedMatrices,
           },
           vtxCount);
-      if (ranges[0].size != 0) {
-        cache.interpUniformBase = ranges[0].offset;
-      }
       cache.interpRecorded = true;
       cache.interpCurrentMatrix = state.currentPnMtx;
       if (gfx::motion_target() == gfx::MotionTarget::Scene) {
@@ -798,7 +796,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       .vertRange = vertRange,
       .idxRange = idxRange,
       .uniformRange = cache.uniformRange,
-      .interpUniformBase = cache.interpUniformBase,
+      .blendedDraw = cache.blendedDraw,
       .immediateData = immediates,
       .vtxCount = vtxCount,
       .indexCount = numIndices,

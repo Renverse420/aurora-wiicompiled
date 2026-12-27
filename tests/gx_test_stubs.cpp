@@ -152,11 +152,9 @@ FrameInterpolationDrawIdentity make_interpolation_draw_identity(HashType, HashTy
                                                                 HashType) noexcept {
   return {};
 }
-std::array<gfx::Range, MaxInterpolatedFrames> record_interpolation_draw(const FrameInterpolationDrawIdentity&,
-                                                                        const Mat4x4<float>&, uint16_t,
-                                                                        const InterpolatedUniformLayout&,
-                                                                        uint32_t) noexcept {
-  return {};
+uint32_t record_interpolation_draw(const FrameInterpolationDrawIdentity&, const Mat4x4<float>&, uint16_t,
+                                   const InterpolatedUniformLayout&, uint32_t) noexcept {
+  return 0;
 }
 void extend_interpolation_draw(uint16_t, uint32_t) noexcept {}
 // As if the rows of every draw were at word 48 of the storage buffer.

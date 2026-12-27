@@ -64,7 +64,8 @@ struct MetalFXSlot {
   std::unique_ptr<webgpu::metalfx::SpatialScaler> scaler;
   wgpu::BindGroup bindGroup;
 };
-std::array<MetalFXSlot, gx::MaxInterpolatedFrames + 1> g_metalfxSlots;
+// As many as the graphics card may have in hand at once.
+std::array<MetalFXSlot, 6> g_metalfxSlots;
 size_t g_metalfxNextSlot = 0;
 webgpu::metalfx::SpatialScaler* g_metalfxPendingOutput = nullptr;
 bool g_metalfxFailed = false;
@@ -574,8 +575,13 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       }
       gfx::depth_peek::after_submit();
     };
-    // Set for the last picture of a frame that got others from DLSS: how long after the one before it this one comes.
+    // Set for the last picture of a frame: how long after it the next one comes. Meanwhile that frame can be encoded.
     uint64_t pictureInterval = 0;
+    // Frame interpolation: the planned picture being presented, when the last one was handed over, and since when the
+    // frame's first one is being prepared (0 once it is).
+    const gfx::BlendedPicture* planned = nullptr;
+    static uint64_t s_lastPictureNanos = 0;
+    uint64_t preparedSince = 0;
     // `presentAt` is when the image should reach the surface (0: immediately). All GPU work,
     // including the surface acquire and blit, is submitted first and only the Present call waits, so
     // that work's variable cost cannot push the present late. Holding the acquired texture across the
@@ -719,6 +725,19 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         ZoneScopedN("Queue Submit");
         g_queue.Submit(1, &buffer);
       }
+      uint32_t pictureNumber = 0;
+      if (planned != nullptr) {
+        if (preparedSince != 0) {
+          const uint64_t taken = gfx::presentation::now_nanos() - preparedSince;
+          gfx::presentation::report_preparation(taken - std::min(taken, acquireNanos));
+          preparedSince = 0;
+        }
+        pictureNumber = gfx::presentation::note_picture_submitted(planned->latestNanos);
+        g_queue.OnSubmittedWorkDone(wgpu::CallbackMode::AllowSpontaneous,
+                                    [pictureNumber](wgpu::QueueWorkDoneStatus, wgpu::StringView) {
+                                      gfx::presentation::note_picture_done(pictureNumber);
+                                    });
+      }
 
       if (g_metalfxPendingOutput) {
         if (!g_metalfxPendingOutput->end_output())
@@ -741,10 +760,22 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           constexpr uint64_t LeastReserve = 1'000'000;
           const uint64_t reserve = std::max(pictureInterval / 3, LeastReserve);
           after_submit();
-          gfx::render_worker::run_ahead(
-              std::chrono::steady_clock::time_point{std::chrono::nanoseconds{presentAt - reserve}});
+          const uint64_t deadline = presentAt - reserve;
+          // Asks for the graphics card's progress now and then, to know how long it takes for a picture.
+          constexpr uint64_t Look = 250'000;
+          while (planned != nullptr && gfx::presentation::now_nanos() + Look < deadline &&
+                 !gfx::presentation::is_picture_done(pictureNumber)) {
+            const uint64_t until = gfx::presentation::now_nanos() + Look;
+            gfx::render_worker::run_ahead(std::chrono::steady_clock::time_point{std::chrono::nanoseconds{until}});
+            gfx::presentation::wait_until(until);
+          }
+          gfx::render_worker::run_ahead(std::chrono::steady_clock::time_point{std::chrono::nanoseconds{deadline}});
         }
-        gfx::presentation::wait_until(presentAt);
+        if (planned != nullptr) {
+          gfx::presentation::wait_for_picture(pictureNumber, presentAt);
+        } else {
+          gfx::presentation::wait_until(presentAt);
+        }
         const uint64_t wakeNanos = gfx::presentation::now_nanos();
         wgpu::ConvertibleStatus status = wgpu::Status::Error;
         uint64_t presentCallNanos = 0;
@@ -801,12 +832,61 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       }
     };
 
-    // Interpolated slots replay the frame with blended transforms and present between frames:
-    // slot k of N+1 goes out at base + k * interval / (N + 1), the native frame last.
+    // Frame interpolation: the frame is shown several times, or once, or not at all, as gfx/picture_clock.hpp planned it.
+    if (replay.planned) {
+      preparedSince = std::max(replay.frame->completeNanos, s_lastPictureNanos);
+      // Whether a picture can still be shown when it should. If nothing was for a while, anything is better.
+      const auto in_time = [&](const gfx::BlendedPicture& picture, uint64_t spacing) {
+        const uint64_t now = gfx::presentation::now_nanos();
+        return now <= picture.latestNanos + spacing / 4 || now > s_lastPictureNanos + 2 * spacing;
+      };
+      const auto show = [&](wgpu::CommandEncoder& pictureEncoder, const gfx::BlendedPicture& picture, bool last,
+                            bool shown) {
+        planned = shown ? &picture : nullptr;
+        present(pictureEncoder, presentSource, last, shown, picture.presentNanos, false, picture.showNanos);
+        planned = nullptr;
+        s_lastPictureNanos = lastPresentCallNanos != 0 ? lastPresentCallNanos : s_lastPictureNanos;
+      };
+      const auto& pictures = replay.pictures;
+      const auto spacing_after = [&](size_t index) {
+        return index + 1 < pictures.size() ? pictures[index + 1].showNanos - pictures[index].showNanos
+               : index != 0                ? pictures[index].showNanos - pictures[index - 1].showNanos
+                                           : schedule.intervalNanos;
+      };
+      for (size_t i = 0; i + 1 < pictures.size(); ++i) {
+        if (!in_time(pictures[i], spacing_after(i))) {
+          gfx::presentation::record_skipped_slot(false);
+          gfx::presentation::report_skipped_picture();
+          continue;
+        }
+        const wgpu::CommandEncoderDescriptor pictureDescriptor{.label = "Blended picture encoder"};
+        auto pictureEncoder = g_device.CreateCommandEncoder(&pictureDescriptor);
+        replay.encode(pictureEncoder, static_cast<uint32_t>(i));
+        show(pictureEncoder, pictures[i], false, true);
+      }
+      gfx::temporal::finish_frame(*replay.frame, encoder, presentSource, gfx::temporal::Generation::None);
+      if (pictures.empty()) {
+        // The display shows nothing between this frame and the next one. What the frame leaves behind is needed.
+        present(encoder, presentSource, true, false, 0, false, 0);
+      } else {
+        const size_t last = pictures.size() - 1;
+        const bool shown = in_time(pictures[last], spacing_after(last));
+        if (!shown) {
+          gfx::presentation::record_skipped_slot(false);
+          gfx::presentation::report_skipped_picture();
+        }
+        pictureInterval = spacing_after(last);
+        show(encoder, pictures[last], true, shown);
+      }
+      after_submit();
+      return;
+    }
+
+    // Pictures generated by DLSS lie between the previous frame and this one: number k of N goes out at
+    // base + k * interval / (N + 1), the frame itself last.
     // A display no faster than the native frame rate cannot show them, so present native frames right away.
     const bool displayShowsMore = gfx::presentation::display_shows_interpolation(schedule.intervalNanos);
-    // Pictures made by DLSS lie between the previous frame and this one as well, but need this one first. Repetitions
-    // of the frame come before it, so it has to wait for them.
+    // They need this frame first.
     using Generation = gfx::temporal::Generation;
     auto generation = displayShowsMore ? Generation::Wanted : Generation::None;
     if (const uint32_t count = gfx::temporal::generation_count();
@@ -816,9 +896,8 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       // up, and with it the game.
       generation = Generation::TooLate;
     }
-    const uint32_t generated =
-        replay.slots == 0 ? gfx::temporal::finish_frame(*replay.frame, encoder, presentSource, generation) : 0;
-    const uint32_t slots = displayShowsMore ? std::max(replay.slots, generated) : 0;
+    const uint32_t generated = gfx::temporal::finish_frame(*replay.frame, encoder, presentSource, generation);
+    const uint32_t slots = displayShowsMore ? generated : 0;
     const uint32_t groupSize = slots + 1;
     const auto deadline = [&](uint32_t slot) -> uint64_t {
       return slots != 0 && schedule.baseNanos != 0 && schedule.intervalNanos != 0
@@ -829,7 +908,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       return !blockingPresent ||
              gfx::presentation::admit_display_present(std::max(presentAt, gfx::presentation::now_nanos()));
     };
-    // Vblank pacing (opt-in, FIFO with interpolation): each vblank gets the last slot due before its latch,
+    // Vblank pacing (opt-in, FIFO with generated pictures): each vblank gets the last slot due before its latch,
     // presented just after the previous latch so a stall of most of a period still makes it. An image that
     // misses its latch takes the next vblank, and that vblank's own slot is dropped.
     const auto grid = gfx::presentation::vblank_paced_presents() && blockingPresent && slots != 0 &&
@@ -865,7 +944,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
     };
     for (uint32_t slot = 0; slot < slots; ++slot) {
       // Each picture DLSS makes builds on the one before, so it is made even if it comes too late to be shown.
-      if (generated != 0 && !gfx::temporal::generate_picture(*replay.frame, slot)) {
+      if (!gfx::temporal::generate_picture(*replay.frame, slot)) {
         break;
       }
       uint64_t presentAt = deadline(slot);
@@ -885,27 +964,19 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           continue;
         }
       }
-      const wgpu::CommandEncoderDescriptor slotDescriptor{.label = "Interpolated frame encoder"};
+      const wgpu::CommandEncoderDescriptor slotDescriptor{.label = "Generated picture encoder"};
       auto slotEncoder = g_device.CreateCommandEncoder(&slotDescriptor);
-      if (generated != 0) {
-        const auto& picture = gfx::temporal::encode_generated_picture(slotEncoder);
-        present(slotEncoder, picture, false, true, presentAt, false, deadline(slot));
-        gfx::temporal::end_generated_picture();
-      } else {
-        replay.encode(slotEncoder, slot);
-        present(slotEncoder, presentSource, false, true, presentAt, false, deadline(slot));
-      }
+      const auto& picture = gfx::temporal::encode_generated_picture(slotEncoder);
+      present(slotEncoder, picture, false, true, presentAt, false, deadline(slot));
+      gfx::temporal::end_generated_picture();
       if (grid) {
         note_present();
       }
     }
-    if (replay.slots != 0) {
-      gfx::temporal::finish_frame(*replay.frame, encoder, presentSource, Generation::None);
-    }
     pictureInterval = generated != 0 ? schedule.intervalNanos / groupSize : 0;
-    // Without interpolation the native frame holds a steady phase on the retrace grid. A frame that
-    // lost its slots while interpolation is on keeps presenting as soon as it is ready.
-    const bool steadyNative = slots == 0 && gx::frame_interpolation_fps() == 0 && schedule.intervalNanos != 0;
+    // Without other pictures the native frame holds a steady phase on the retrace grid.
+    const bool steadyNative =
+        slots == 0 && gfx::temporal::state().generatedFrames == 0 && schedule.intervalNanos != 0;
     if (grid) {
       uint64_t presentAt = 0;
       // A frame with nothing on screen yet shows its native image at once, so lateness never blanks it.
