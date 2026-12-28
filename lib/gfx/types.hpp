@@ -47,6 +47,8 @@ struct BlendedPicture {
   uint64_t showNanos = 0;
   uint64_t presentNanos = 0;
   uint64_t latestNanos = 0;
+  // Not done by then, it is late enough to ask whether the graphics card has too much to do.
+  uint64_t overdueNanos = 0;
   float weight = 1.f;
 };
 // What is shown of a frame, and the frame itself.

@@ -558,6 +558,9 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
                      const gfx::InterpolationReplay& replay) {
     const auto presentMode = webgpu::g_graphicsConfig.surfaceConfiguration.presentMode;
     const bool blockingPresent = presentMode == wgpu::PresentMode::Fifo || presentMode == wgpu::PresentMode::FifoRelaxed;
+    // A window has few images. With Metal and Vulkan it may take until the display shows another one before the next is
+    // free, without V-Sync as well. Direct3D 12 only waits for the graphics card then.
+    const bool imageMayBeAwaited = webgpu::g_backendType != wgpu::BackendType::D3D12;
     // A headless window never reaches the screen: render and submit as usual, but skip the acquire, blit and present.
     const bool headless = window::is_headless();
     // The last present's Present call time, for the vblank pacer.
@@ -577,10 +580,11 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
     };
     // Set for the last picture of a frame: how long after it the next one comes. Meanwhile that frame can be encoded.
     uint64_t pictureInterval = 0;
-    // Frame interpolation: the planned picture being presented, when the last one was handed over, and since when the
-    // frame's first one is being prepared (0 once it is).
+    // Frame interpolation: the planned picture being presented, when the last one was handed over and how long this
+    // thread waited before, and since when the frame's first one is being prepared (0 once it is).
     const gfx::BlendedPicture* planned = nullptr;
     static uint64_t s_lastPictureNanos = 0;
+    static uint64_t s_restNanos = 0;
     uint64_t preparedSince = 0;
     // `presentAt` is when the image should reach the surface (0: immediately). All GPU work,
     // including the surface acquire and blit, is submitted first and only the Present call waits, so
@@ -591,10 +595,29 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
                              uint64_t contentNanos) {
       lastPresentCallNanos = 0;
       show = show && !headless;
-      if (show && blockingPresent) {
+      gfx::presentation::PictureSubmission submission;
+      uint32_t sceneNumber = 0;
+      if (planned != nullptr) {
+        // To hand a picture over takes a moment as well, so that less than this is no rest.
+        constexpr uint64_t LeastRest = 500'000;
+        submission = {.overdueNanos = planned->overdueNanos,
+                      .first = preparedSince != 0,
+                      .cardBusy = gfx::presentation::is_graphics_card_busy(),
+                      .threadBusy = std::exchange(s_restNanos, 0) < LeastRest};
+      }
+      if (show && (blockingPresent || (planned != nullptr && imageMayBeAwaited))) {
+        // The graphics card can go ahead with the scene while the window's next image is still on the screen.
         const wgpu::CommandBufferDescriptor sceneDescriptor{.label = "Scene command buffer"};
         const auto sceneCommands = encoder.Finish(&sceneDescriptor);
         g_queue.Submit(1, &sceneCommands);
+        if (planned != nullptr) {
+          submission.submitNanos = gfx::presentation::now_nanos();
+          sceneNumber = gfx::presentation::note_scene_submitted();
+          g_queue.OnSubmittedWorkDone(wgpu::CallbackMode::AllowSpontaneous,
+                                      [sceneNumber](wgpu::QueueWorkDoneStatus, wgpu::StringView) {
+                                        gfx::presentation::note_scene_done(sceneNumber);
+                                      });
+        }
 
         const wgpu::CommandEncoderDescriptor presentDescriptor{.label = "Present encoder"};
         encoder = g_device.CreateCommandEncoder(&presentDescriptor);
@@ -631,6 +654,11 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           }
         }
       }
+
+      // Not if the scene still isn't done: then nothing had to wait for the image.
+      constexpr uint64_t LongWait = 500'000;
+      submission.awaitedImage =
+          sceneNumber != 0 && acquireNanos > LongWait && gfx::presentation::is_scene_done(sceneNumber);
 
       const bool canPresent = currentTexture && currentView;
 
@@ -727,12 +755,16 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       }
       uint32_t pictureNumber = 0;
       if (planned != nullptr) {
-        if (preparedSince != 0) {
-          const uint64_t taken = gfx::presentation::now_nanos() - preparedSince;
-          gfx::presentation::report_preparation(taken - std::min(taken, acquireNanos));
+        if (submission.submitNanos == 0) {
+          submission.submitNanos = gfx::presentation::now_nanos();
+        }
+        if (submission.first) {
+          // Without the wait for the window's image, if that came before.
+          const uint64_t taken = submission.submitNanos - preparedSince;
+          gfx::presentation::report_preparation(taken - std::min(taken, sceneNumber == 0 ? acquireNanos : 0));
           preparedSince = 0;
         }
-        pictureNumber = gfx::presentation::note_picture_submitted(planned->latestNanos);
+        pictureNumber = gfx::presentation::note_picture_submitted(submission);
         g_queue.OnSubmittedWorkDone(wgpu::CallbackMode::AllowSpontaneous,
                                     [pictureNumber](wgpu::QueueWorkDoneStatus, wgpu::StringView) {
                                       gfx::presentation::note_picture_done(pictureNumber);
@@ -771,6 +803,7 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
           }
           gfx::render_worker::run_ahead(std::chrono::steady_clock::time_point{std::chrono::nanoseconds{deadline}});
         }
+        const uint64_t restSince = gfx::presentation::now_nanos();
         if (planned != nullptr) {
           gfx::presentation::wait_for_picture(pictureNumber, presentAt);
         } else {
@@ -791,9 +824,10 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         }
         if (blockingPresent) {
           gfx::presentation::report_display_present_wait(surfaceWaitNanos);
-          if (planned != nullptr) {
-            gfx::presentation::report_picture_wait(surfaceWaitNanos, planned->latestNanos);
-          }
+        }
+        if (planned != nullptr) {
+          gfx::presentation::report_picture_wait(surfaceWaitNanos, planned->latestNanos);
+          s_restNanos = wakeNanos - restSince + surfaceWaitNanos;
         }
 
         if (status) {
@@ -860,8 +894,11 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
       };
       for (size_t i = 0; i + 1 < pictures.size(); ++i) {
         if (gfx::presentation::take_display_full()) {
-          // Each would wait for the one before it to be shown, and be late itself. Without this one there is room.
+          // Each would wait for the one before it to be shown, and be late itself. Without this one there is room. Now
+          // and then that is because the display is not quite as fast as it says. If it is often, there is too much
+          // work.
           gfx::presentation::record_skipped_slot(true);
+          gfx::presentation::report_skipped_picture();
           continue;
         }
         if (!in_time(pictures[i], spacing_after(i))) {

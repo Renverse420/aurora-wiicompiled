@@ -77,8 +77,8 @@ bool usually_several_pictures() noexcept;
 bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures);
 // How many retraces the game takes for a step, as far as it is known: 2 at 30 FPS.
 uint32_t step_retraces() noexcept;
-// And these for the render worker: how long the first picture of a frame took to prepare, pictures that were left out
-// because it was too late for them, and frames that were shown as they are.
+// And these for the render worker: how long the first picture of a frame took to prepare, pictures that were left out,
+// and frames that were shown as they are.
 void report_preparation(uint64_t nanos) noexcept;
 // The frame producer has waited this long for a frame slot. The render worker keeps those until their pictures are
 // shown.
@@ -87,9 +87,30 @@ void report_skipped_picture() noexcept;
 void report_plain_frame() noexcept;
 // After another rate was set, on any thread.
 void reset_picture_budget() noexcept;
-// Follows the graphics card: a picture's commands have been submitted, and should be done by `latestNanos`. Returns a
-// number for note_picture_done, which may be called on any thread.
-uint32_t note_picture_submitted(uint64_t latestNanos) noexcept;
+// Follows the graphics card. Before it is given a picture: whether it is still busy with the one before.
+bool is_graphics_card_busy() noexcept;
+// A picture's scene can be submitted before the rest, which needs an image of the window. note_scene_done() may be
+// called on any thread.
+uint32_t note_scene_submitted() noexcept;
+void note_scene_done(uint32_t number) noexcept;
+bool is_scene_done(uint32_t number) noexcept;
+struct PictureSubmission {
+  // When it was given the picture, or the first part of it.
+  uint64_t submitNanos = 0;
+  // Not done by then, the picture is late.
+  uint64_t overdueNanos = 0;
+  // The first one of its frame.
+  bool first = false;
+  // What is_graphics_card_busy() said.
+  bool cardBusy = false;
+  // This thread had nothing to wait for since the picture before.
+  bool threadBusy = false;
+  // The scene was done before the window had an image for the picture. What it took says nothing about the work then.
+  bool awaitedImage = false;
+};
+// All of a picture's commands have been submitted. Returns a number for note_picture_done, which may be called on any
+// thread.
+uint32_t note_picture_submitted(const PictureSubmission& submission) noexcept;
 void note_picture_done(uint32_t number) noexcept;
 bool is_picture_done(uint32_t number) noexcept;
 // Waits like wait_until, and looks after the graphics card meanwhile.

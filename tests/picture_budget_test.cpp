@@ -1,94 +1,270 @@
-// Fewer pictures while the graphics card cannot keep up: how many, for how long, and never fewer than the game's steps.
+// Fewer pictures while there is too much work for them: what is a sign of that, how many, for how long, and never fewer
+// than the game's steps.
 #include <gtest/gtest.h>
 
 #include "gfx/picture_budget.hpp"
 
+#include <concepts>
+
 namespace aurora::gfx {
 namespace {
-// Shows pictures, or plain frames when there are none, on a card that manages `possible` times of the display for one.
-// Returns how many windows of 120 it took until the stride changed, up to `most`.
-uint32_t run_until_change(PictureBudget& budget, uint32_t longest, uint32_t possible, uint32_t most = 1000) {
-  const uint32_t before = budget.stride();
-  for (uint32_t i = 1; i <= most * 120; ++i) {
-    if (budget.stride() == 0) {
-      budget.note_plain_frame();
+constexpr uint64_t Second = 1'000'000'000;
+
+// Pictures one after the other, or plain frames when there are none, on a display with `rate` times a second.
+class Show {
+public:
+  explicit Show(uint32_t rate, uint32_t longest) : m_rate{rate}, m_longest{longest} {}
+
+  // For so long. `tooMuch` is asked about each picture, with the seconds since the start.
+  template <std::invocable<double> TooMuch>
+  void run(double seconds, TooMuch tooMuch) {
+    const uint64_t end = m_now + static_cast<uint64_t>(seconds * static_cast<double>(Second));
+    while (m_now < end) {
+      step(tooMuch);
+    }
+  }
+
+  // Until the stride changes. Returns the seconds that took, or `most`.
+  template <std::invocable<double> TooMuch>
+  double until_change(TooMuch tooMuch, double most = 1000.0) {
+    const uint32_t before = budget.stride();
+    const uint64_t start = m_now;
+    while (budget.stride() == before && since(start) < most) {
+      step(tooMuch);
+    }
+    return since(start);
+  }
+
+  // A graphics card that manages `possible` times of the display for one picture.
+  double until_change(uint32_t possible, double most = 1000.0) {
+    return until_change([this, possible](double) { return budget.stride() < possible; }, most);
+  }
+
+  void pause(double seconds) { m_now += static_cast<uint64_t>(seconds * static_cast<double>(Second)); }
+  void limit(uint32_t longest) { m_longest = longest; }
+
+  PictureBudget budget;
+
+private:
+  [[nodiscard]] double since(uint64_t start) const {
+    return static_cast<double>(m_now - start) / static_cast<double>(Second);
+  }
+
+  template <std::invocable<double> TooMuch>
+  void step(TooMuch tooMuch) {
+    if (const uint32_t stride = budget.stride(); stride == 0) {
+      m_now += Second / 60;
+      budget.note_plain_frame(m_now);
     } else {
-      budget.note(budget.stride() >= possible, longest);
-    }
-    if (budget.stride() != before) {
-      return (i + 119) / 120;
+      m_now += Second * stride / m_rate;
+      budget.note(tooMuch(since(Start)), m_longest, m_now);
     }
   }
-  return most;
+
+  static constexpr uint64_t Start = 1000 * Second;
+  uint32_t m_rate;
+  uint32_t m_longest;
+  uint64_t m_now = Start;
+};
+
+constexpr auto Never = [](double) { return false; };
+constexpr auto Always = [](double) { return true; };
+
+TEST(PictureBudgetTest, StaysWhileTheComputerKeepsUp) {
+  Show show{165, 2};
+  EXPECT_GE(show.until_change(1, 200.0), 200.0);
+  EXPECT_EQ(show.budget.stride(), 1u);
 }
 
-TEST(PictureBudgetTest, StaysWhileTheCardKeepsUp) {
-  PictureBudget budget;
-  EXPECT_EQ(run_until_change(budget, 2, 1, 200), 200u);
-  EXPECT_EQ(budget.stride(), 1u);
+TEST(PictureBudgetTest, SinglePicturesDoNotCount) {
+  Show show{165, 2};
+  int number = 0;
+  show.run(100.0, [&](double) { return ++number % 6 == 0; });
+  EXPECT_EQ(show.budget.stride(), 1u);
 }
 
-TEST(PictureBudgetTest, SingleLatePicturesDoNotCount) {
-  PictureBudget budget;
-  for (int i = 0; i < 12000; ++i) {
-    budget.note(i % 6 != 0, 2);
+TEST(PictureBudgetTest, OneBadSecondIsNoOverload) {
+  // Wherever it falls, and at every rate.
+  for (const uint32_t rate : {75u, 120u, 165u, 240u, 360u}) {
+    for (int part = 0; part < 50; ++part) {
+      Show show{rate, std::max((rate - 1) / 60, 1u)};
+      const double from = 5.0 + 0.01 * part;
+      show.run(10.0, [&](double at) { return at >= from && at < from + 1.0; });
+      EXPECT_EQ(show.budget.stride(), 1u) << rate << " a second, from " << from;
+    }
   }
-  EXPECT_EQ(budget.stride(), 1u);
+}
+
+TEST(PictureBudgetTest, TwoAndAHalfBadSecondsAre) {
+  for (const uint32_t rate : {75u, 120u, 165u, 240u, 360u}) {
+    for (int part = 0; part < 50; ++part) {
+      Show show{rate, std::max((rate - 1) / 60, 1u)};
+      const double from = 5.0 + 0.01 * part;
+      show.run(from + 2.5, [&](double at) { return at >= from; });
+      EXPECT_NE(show.budget.stride(), 1u) << rate << " a second, from " << from;
+    }
+  }
+}
+
+TEST(PictureBudgetTest, TroubleHalfOfTheTimeIsAnOverload) {
+  Show show{120, 1};
+  EXPECT_LT(show.until_change([](double at) { return static_cast<int>(at) % 2 == 0; }, 60.0), 6.0);
+  EXPECT_EQ(show.budget.stride(), 0u);
+}
+
+TEST(PictureBudgetTest, ABadSecondNowAndThenIsNot) {
+  Show show{120, 1};
+  show.run(300.0, [](double at) { return static_cast<int>(at) % 5 == 0; });
+  EXPECT_EQ(show.budget.stride(), 1u);
+}
+
+TEST(PictureBudgetTest, WhatWasBeforeAPauseDoesNotCount) {
+  for (int part = 0; part < 50; ++part) {
+    Show show{120, 1};
+    for (int i = 0; i < 10; ++i) {
+      show.run(1.0 + 0.01 * part, Always);
+      show.pause(20.0);
+    }
+    EXPECT_EQ(show.budget.stride(), 1u) << part;
+  }
 }
 
 TEST(PictureBudgetTest, AtLeastAsManyPicturesAsSteps) {
   // 165 pictures a second and 60 steps: every second time is 82.5, every third would be 55.
-  PictureBudget budget;
-  EXPECT_EQ(run_until_change(budget, 2, 9), 1u);
-  EXPECT_EQ(budget.stride(), 2u);
-  EXPECT_EQ(run_until_change(budget, 2, 9), 1u);
-  EXPECT_EQ(budget.stride(), 0u);
+  Show show{165, 2};
+  EXPECT_NEAR(show.until_change(9), 2.0, 0.2);
+  EXPECT_EQ(show.budget.stride(), 2u);
+  EXPECT_NEAR(show.until_change(9), 1.0, 0.1);
+  EXPECT_EQ(show.budget.stride(), 0u);
 }
 
 TEST(PictureBudgetTest, TriesAgainLessAndLessOften) {
-  PictureBudget budget;
-  run_until_change(budget, 2, 9);
-  run_until_change(budget, 2, 9);
-  ASSERT_EQ(budget.stride(), 0u);
-  for (const uint32_t patience : {5u, 10u, 20u, 40u, 80u, 80u}) {
-    EXPECT_EQ(run_until_change(budget, 2, 9), patience);
-    EXPECT_EQ(budget.stride(), 2u);
-    EXPECT_EQ(run_until_change(budget, 2, 9), 1u);
-    EXPECT_EQ(budget.stride(), 0u);
+  Show show{165, 2};
+  show.until_change(9);
+  show.until_change(9);
+  ASSERT_EQ(show.budget.stride(), 0u);
+  for (const double patience : {10.0, 20.0, 40.0, 80.0, 160.0, 160.0}) {
+    EXPECT_NEAR(show.until_change(9), patience, 0.1);
+    EXPECT_EQ(show.budget.stride(), 2u);
+    EXPECT_NEAR(show.until_change(9), 1.0, 0.1);
+    EXPECT_EQ(show.budget.stride(), 0u);
   }
 }
 
-TEST(PictureBudgetTest, ComesBackWhenTheCardIsFree) {
-  PictureBudget budget;
-  run_until_change(budget, 3, 9);
-  run_until_change(budget, 3, 9);
-  run_until_change(budget, 3, 9);
-  ASSERT_EQ(budget.stride(), 0u);
-  EXPECT_EQ(run_until_change(budget, 3, 1), 5u);
-  EXPECT_EQ(budget.stride(), 3u);
-  EXPECT_EQ(run_until_change(budget, 3, 1), 5u);
-  EXPECT_EQ(budget.stride(), 2u);
-  EXPECT_EQ(run_until_change(budget, 3, 1), 5u);
-  EXPECT_EQ(budget.stride(), 1u);
+TEST(PictureBudgetTest, ComesBackWhenTheComputerIsFree) {
+  Show show{240, 3};
+  show.until_change(9);
+  show.until_change(9);
+  show.until_change(9);
+  ASSERT_EQ(show.budget.stride(), 0u);
+  EXPECT_NEAR(show.until_change(1), 10.0, 0.1);
+  EXPECT_EQ(show.budget.stride(), 3u);
+  EXPECT_NEAR(show.until_change(1), 5.0, 0.6);
+  EXPECT_EQ(show.budget.stride(), 2u);
+  EXPECT_NEAR(show.until_change(1), 5.0, 0.6);
+  EXPECT_EQ(show.budget.stride(), 1u);
+}
+
+TEST(PictureBudgetTest, ABadSecondIsNoTimeForMore) {
+  // Fewer pictures, and it goes well until just before it would be time for more.
+  Show show{240, 3};
+  show.until_change(2);
+  ASSERT_EQ(show.budget.stride(), 2u);
+  show.run(4.2, Never);
+  show.run(1.0, Always);
+  EXPECT_EQ(show.budget.stride(), 2u);
+  EXPECT_LT(show.until_change(1), 1.1);
+  EXPECT_EQ(show.budget.stride(), 1u);
+}
+
+TEST(PictureBudgetTest, ATryIsNotJudgedByItsFirstMoment) {
+  // The graphics card has saved power until now.
+  Show show{120, 1};
+  show.until_change(9);
+  ASSERT_EQ(show.budget.stride(), 0u);
+  show.until_change(1);
+  ASSERT_EQ(show.budget.stride(), 1u);
+  show.run(0.4, Always);
+  show.run(20.0, Never);
+  EXPECT_EQ(show.budget.stride(), 1u);
+}
+
+TEST(PictureBudgetTest, ATryThatWentWellSurvivesABadSecond) {
+  Show show{120, 1};
+  show.until_change(9);
+  show.until_change(1);
+  ASSERT_EQ(show.budget.stride(), 1u);
+  show.run(1.5, Never);
+  show.run(1.0, Always);
+  show.run(5.0, Never);
+  EXPECT_EQ(show.budget.stride(), 1u);
+}
+
+TEST(PictureBudgetTest, PicturesStillOnTheirWayDoNotCount) {
+  // They were given to the graphics card before there were none.
+  Show show{120, 1};
+  show.until_change(9);
+  ASSERT_EQ(show.budget.stride(), 0u);
+  for (int i = 0; i < 100; ++i) {
+    show.budget.note(true, 1, 1010 * Second);
+  }
+  EXPECT_EQ(show.budget.stride(), 0u);
+  show.until_change(1);
+  ASSERT_EQ(show.budget.stride(), 1u);
+  show.run(5.0, Never);
+  EXPECT_EQ(show.budget.stride(), 1u);
 }
 
 TEST(PictureBudgetTest, ASlowDisplayHasNothingToSpare) {
   // 50 pictures a second for 60 steps: leaving some out would only make it worse.
-  PictureBudget budget;
-  for (int i = 0; i < 2000; ++i) {
-    budget.note(false, 0);
-  }
-  EXPECT_EQ(budget.stride(), 1u);
+  Show show{50, 0};
+  show.run(40.0, Always);
+  EXPECT_EQ(show.budget.stride(), 1u);
 }
 
 TEST(PictureBudgetTest, FollowsALowerLimit) {
   // From a display with 240 pictures a second to one with 120.
-  PictureBudget budget;
-  run_until_change(budget, 3, 9);
-  run_until_change(budget, 3, 9);
-  ASSERT_EQ(budget.stride(), 3u);
-  EXPECT_EQ(run_until_change(budget, 1, 9), 1u);
-  EXPECT_EQ(budget.stride(), 0u);
+  Show show{240, 3};
+  show.until_change(9);
+  show.until_change(9);
+  ASSERT_EQ(show.budget.stride(), 3u);
+  show.limit(1);
+  show.run(0.1, Never);
+  EXPECT_EQ(show.budget.stride(), 1u);
+  EXPECT_NEAR(show.until_change(9), 1.0, 0.1);
+  EXPECT_EQ(show.budget.stride(), 0u);
+}
+
+TEST(PictureBudgetTest, AnotherRateStartsAfresh) {
+  Show show{120, 1};
+  show.until_change(9);
+  ASSERT_EQ(show.budget.stride(), 0u);
+  show.budget.reset();
+  EXPECT_EQ(show.budget.stride(), 1u);
+  EXPECT_NEAR(show.until_change(9), 2.0, 0.2);
+}
+
+// Due at 1,000.
+TEST(PictureOutcomeTest, LateWithoutARestIsTooMuchWork) {
+  EXPECT_TRUE((PictureOutcome{.doneNanos = 1200, .unfinishedNanos = 1100, .overdueNanos = 1000, .cardBusy = true}
+                   .shows_too_much_work()));
+  EXPECT_TRUE((PictureOutcome{.doneNanos = 1200, .unfinishedNanos = 1100, .overdueNanos = 1000, .threadBusy = true}
+                   .shows_too_much_work()));
+}
+
+TEST(PictureOutcomeTest, LateAfterARestIsNot) {
+  // A Mac at 120 pictures a second with a third of its graphics card in use: the window's next image came late, or the
+  // card ran slowly to save power. Counted as too much work, it went back to 60 again and again.
+  EXPECT_FALSE(
+      (PictureOutcome{.doneNanos = 1200, .unfinishedNanos = 1100, .overdueNanos = 1000}.shows_too_much_work()));
+}
+
+TEST(PictureOutcomeTest, InTimeIsNot) {
+  EXPECT_FALSE((PictureOutcome{.doneNanos = 900, .unfinishedNanos = 800, .overdueNanos = 1000, .cardBusy = true}
+                    .shows_too_much_work()));
+  // Nobody has looked from 950 to 1,300.
+  EXPECT_FALSE((PictureOutcome{.doneNanos = 1300, .unfinishedNanos = 950, .overdueNanos = 1000, .cardBusy = true}
+                    .shows_too_much_work()));
 }
 } // namespace
 } // namespace aurora::gfx
