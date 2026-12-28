@@ -2772,12 +2772,16 @@ bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
     // What has no past moves with what is around it, as a part of a kart that comes into view does, or else stands
     // still in the world while the camera moves.
     static PartsAround parts;
+    static PartsAround lastParts;
+    std::swap(parts, lastParts);
     parts.clear();
+    if (!blending || s_previousFrameTransforms.empty()) {
+      lastParts.clear();
+    }
     const auto place_of = [](const Mat3x4<float>& pose) {
       return std::array<float, 3>{pose.m0.w(), pose.m1.w(), pose.m2.w()};
     };
-    const bool newQuads = blending && std::ranges::find(s_previousQuads, NoQuad) != s_previousQuads.end();
-    for (size_t draw = 0; (!strangers.empty() || newQuads) && draw < preparedTransforms.size(); ++draw) {
+    for (size_t draw = 0; blending && draw < preparedTransforms.size(); ++draw) {
       const auto& prepared = preparedTransforms[draw];
       const auto& entry = s_currentFrameTransforms[draw];
       const size_t offset = entry.transform.indexedMatrices
@@ -2799,7 +2803,12 @@ bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
                                   const std::array<float, 3>& place) -> std::optional<Affine> {
       const auto* camera = camera_of(transform);
       const auto* view = camera != nullptr && camera->toPrevious ? &*camera->toPrevious : nullptr;
-      const auto motion = parts.motion_at(transform.viewportIdentity, place, view);
+      auto motion = parts.motion_at(transform.viewportIdentity, place, view);
+      if (!motion) {
+        // It may have taken the place of something that is gone: a kart farther away is another model, and one that
+        // uses a Bullet Bill is none at all. Then it goes on as that did.
+        motion = lastParts.motion_at(transform.viewportIdentity, place, view);
+      }
       return motion || view == nullptr ? motion : std::optional{*view};
     };
     static std::vector<Carried> carried;

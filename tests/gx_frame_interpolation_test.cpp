@@ -547,6 +547,23 @@ TEST_F(FrameInterpolationTest, NewcomersMoveWithWhatIsAroundThem) {
   EXPECT_NEAR(staged_position(block(5, 0, 2), 1).m1.w(), 90.f, 1e-2f);
 }
 
+TEST_F(FrameInterpolationTest, AnotherModelGoesOnAsTheOneBefore) {
+  // A kart that keeps its place ahead of the camera is shown with another model from the third frame on. A sign that
+  // comes into view at the same time stands still in the world.
+  const auto course = [](float z) { return Draw{.geometry = 2, .slots = {translation(3000.f, 0.f, z)}}; };
+  const auto kart = [](HashType model) {
+    return Draw{
+        .geometry = model, .texture = model, .slots = {translation(20.f, -100.f, -600.f)}, .material = 10 + model};
+  };
+  run_frame({course(-9000.f), kart(3)});
+  run_frame({course(-8900.f), kart(3)});
+  run_frame({course(-8800.f), kart(4), {.geometry = 5, .slots = {translation(-2000.f, 0.f, -4000.f)}, .material = 20}});
+  EXPECT_NEAR(staged_position(block(0, 0, 2)).m2.w(), -8850.f, 1e-2f);
+  EXPECT_NEAR(staged_position(block(1, 0, 2)).m2.w(), -600.f, 1e-2f);
+  EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), 20.f, 1e-2f);
+  EXPECT_NEAR(staged_position(block(2, 0, 2)).m2.w(), -4050.f, 1e-2f);
+}
+
 TEST_F(FrameInterpolationTest, ACameraPutElsewhereCutsThePicture) {
   // On a course that looks the same everywhere, and with a clock over it.
   const auto frame = [](float z, float clock) {
