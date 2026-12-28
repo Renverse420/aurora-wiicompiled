@@ -834,7 +834,7 @@ void end_frame(EndFrameCallback callback) {
   // Blended blocks are written into the mapped staging buffer, so this precedes the unmap.
   const bool moves =
       gx::finalize_frame_interpolation(weights, frame.uniforms, g_resources.limits.minUniformBufferOffsetAlignment,
-                                       frame.blendedBlocks, frame.verts, frame.blendedVertices);
+                                       frame.blendedBlocks, frame.verts, frame.blendedVertices, frame.blendedTextures);
   if (!moves && frame.pictures.size() > 1) {
     // They would all be the same, as in a menu: the frame is shown once, when the first of them would be.
     frame.pictures.resize(1);
@@ -879,11 +879,16 @@ void end_frame(EndFrameCallback callback) {
                   packet.blendedVertices.empty()
                       ? std::span<const uint32_t>{}
                       : std::span{packet.blendedVertices}.subspan(index * blendedDraws, blendedDraws);
+              gx::g_blendedTextures =
+                  packet.blendedTextures.empty()
+                      ? std::span<const WGPUBindGroup>{}
+                      : std::span{packet.blendedTextures}.subspan(index * blendedDraws, blendedDraws);
               for (const auto& op : packet.ops) {
                 detail::encode_replay_op(cmd, packet, op, weight);
               }
               gx::g_blendedBlocks = {};
               gx::g_blendedVertices = {};
+              gx::g_blendedTextures = {};
               temporal::finish_replay(cmd, packet);
             },
         .frame = &packet,

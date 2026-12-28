@@ -144,6 +144,7 @@ protected:
               .solid = draw.quads.empty(),
               .flat = draw.flat,
               .owned = !draw.quads.empty(),
+              .textures = textures_of(draw.texture),
           },
           InterpolatedUniformLayout{
               .sourceUniformData = uniform.data(),
@@ -170,7 +171,7 @@ protected:
         m_vertices.append(vertices.data(), vertices.size());
       }
     }
-    m_moves = finalize_frame_interpolation(weights, m_uniforms, 256, m_copies, m_vertices, m_vertexCopies);
+    m_moves = finalize_frame_interpolation(weights, m_uniforms, 256, m_copies, m_vertices, m_vertexCopies, m_textures);
     std::vector<const uint8_t*> staged;
     for (size_t draw = 0; draw < draws.size(); ++draw) {
       staged.push_back(block(draw, 0, weights.size()));
@@ -182,6 +183,12 @@ protected:
   const uint8_t* block(size_t draw, size_t picture, size_t pictures) const {
     const uint32_t copy = picture + 1 < pictures ? m_copies[picture * m_own.size() + draw] : NoBlendedCopy;
     return m_uniforms.data() + (copy != NoBlendedCopy ? copy : m_own[draw]);
+  }
+
+  // What stands for the textures of a draw, and those that it has in a picture instead of its own, if any.
+  static WGPUBindGroup textures_of(HashType texture) { return reinterpret_cast<WGPUBindGroup>(texture * 16); }
+  WGPUBindGroup other_textures(size_t draw, size_t picture) const {
+    return m_textures.empty() ? nullptr : m_textures[picture * m_own.size() + draw];
   }
 
   // A corner of a draw's quad in a picture.
@@ -215,6 +222,7 @@ protected:
   ByteBuffer m_vertices;
   std::vector<uint32_t> m_ownVertices;
   std::vector<uint32_t> m_vertexCopies;
+  std::vector<WGPUBindGroup> m_textures;
 };
 
 Mat3x4<float> staged_position(const uint8_t* uniform, size_t slot = 0) {
@@ -435,6 +443,111 @@ TEST_F(FrameInterpolationTest, APanePutElsewhereIsNotSweptThere) {
   run_frame({{.slots = {translation(-200.f, 0.f, -500.f)}}});
   run_frame({{.slots = {translation(200.f, 0.f, -500.f)}}});
   EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w(), 0.f, 1e-3f);
+}
+
+// The item roulette: an upper and a lower pane, each with a background and a picture on it, as sides of a drum whose
+// upper one has come this far, in degrees.
+std::vector<Draw> roulette(float degrees, HashType upperPicture, HashType lowerPicture, float x = -300.f) {
+  constexpr float Radius = 42.f;
+  constexpr float Size = 2.1f;
+  const float sine = std::sin(degrees * 3.14159265f / 180.f);
+  const float cosine = std::cos(degrees * 3.14159265f / 180.f);
+  const auto pane = [&](uint64_t source, HashType geometry, HashType picture, float open, float middle, float color) {
+    return Draw{.geometry = geometry,
+                .texture = picture,
+                .slots = {{{Size, 0.f, 0.f, x}, {0.f, Size * open, 0.f, middle}, {0.f, 0.f, 1.f, 0.f}}},
+                .color = color,
+                .source = source,
+                .flat = true};
+  };
+  constexpr HashType Background = 50;
+  // The background is a little higher, and seen from the side as much less so.
+  return {pane(0x1000, 5, Background, sine, 200.f + (Radius + 2.f) * cosine, 1.f),
+          pane(0x1200, 6, upperPicture, sine, 200.f + Radius * cosine, 0.2f),
+          pane(0x1400, 5, Background, cosine, 200.f - (Radius - 2.f) * sine, 0.5f),
+          pane(0x1600, 6, lowerPicture, cosine, 200.f - Radius * sine, 0.6f)};
+}
+
+TEST_F(FrameInterpolationTest, ARouletteTurnsOnWhileItsPanesHandOnTheirPictures) {
+  constexpr HashType Star = 11;
+  constexpr HashType Shell = 12;
+  constexpr HashType Mushroom = 13;
+  const std::vector weights{0.25f, 0.5f, 0.875f, 1.f};
+  run_frame(roulette(60.f, Shell, Star, -300.f));
+  run_frame(roulette(10.f, Mushroom, Shell, -292.f), weights);
+  EXPECT_TRUE(m_moves);
+  // 40 degrees on, and 30 of them until the shell goes on in the lower pane.
+  const std::array degrees{70.f, 80.f, 5.f};
+  for (size_t picture = 0; picture < degrees.size(); ++picture) {
+    const auto expected = roulette(degrees[picture], 0, 0, -300.f + 8.f * weights[picture]);
+    for (size_t draw = 0; draw < expected.size(); ++draw) {
+      const auto position = staged_position(block(draw, picture, weights.size()));
+      EXPECT_NEAR(position.m0.w(), expected[draw].slots[0].m0.w(), 1e-3f) << draw << " in picture " << picture;
+      EXPECT_NEAR(position.m0.x(), 2.1f, 1e-6f);
+      EXPECT_NEAR(position.m1.y(), expected[draw].slots[0].m1.y(), 5e-3f) << draw << " in picture " << picture;
+      EXPECT_NEAR(position.m1.w(), expected[draw].slots[0].m1.w(), 0.05f) << draw << " in picture " << picture;
+    }
+    const bool handedOn = picture == 2;
+    EXPECT_EQ(other_textures(1, picture), handedOn ? nullptr : textures_of(Shell));
+    EXPECT_EQ(other_textures(3, picture), handedOn ? nullptr : textures_of(Star));
+    EXPECT_EQ(other_textures(0, picture), nullptr);
+    EXPECT_EQ(other_textures(2, picture), nullptr);
+  }
+  // The shell gets darker on its way, and the others stay as they are.
+  EXPECT_NEAR(staged_color(block(1, 0, 4)), 0.3f, 1e-5f);
+  EXPECT_NEAR(staged_color(block(3, 0, 4)), 0.6f, 1e-5f);
+  EXPECT_NEAR(staged_color(block(1, 2, 4)), 0.2f, 1e-5f);
+  EXPECT_NEAR(staged_color(block(3, 2, 4)), 0.55f, 1e-5f);
+  // The frame itself is as the game made it, and the next one goes on from there.
+  EXPECT_NEAR(staged_position(block(3, 3, 4)).m1.y(), roulette(10.f, 0, 0)[3].slots[0].m1.y(), 1e-6f);
+  run_frame(roulette(50.f, Mushroom, Shell, -292.f));
+  EXPECT_TRUE(m_textures.empty());
+  const float between = (std::sin(0.17453293f) + std::sin(0.87266463f)) / 2.f * 2.1f;
+  EXPECT_NEAR(staged_position(block(1, 0, 2)).m1.y(), between, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, ARouletteMayShowTheSamePictureTwice) {
+  // After the shell comes another one, and then it is the other way round.
+  for (const auto& [upper, lower, next] : {std::array<HashType, 3>{12, 11, 12}, std::array<HashType, 3>{12, 12, 13}}) {
+    run_frame({});
+    run_frame(roulette(60.f, upper, lower));
+    run_frame(roulette(10.f, next, upper), {0.25f, 1.f});
+    EXPECT_NEAR(staged_position(block(1, 0, 2)).m1.y(), roulette(70.f, 0, 0)[1].slots[0].m1.y(), 5e-3f);
+    EXPECT_NEAR(staged_position(block(3, 0, 2)).m1.y(), roulette(70.f, 0, 0)[3].slots[0].m1.y(), 5e-3f);
+  }
+}
+
+TEST_F(FrameInterpolationTest, ARouletteHasOnlyItsOwnPicturesInTheFrameItself) {
+  run_frame(roulette(60.f, 12, 11));
+  // Its last picture comes before the panes hand on theirs, but the frame has the new ones.
+  run_frame(roulette(10.f, 13, 12), {0.3f, 0.6f});
+  EXPECT_EQ(other_textures(1, 0), textures_of(12));
+  EXPECT_NEAR(staged_position(block(1, 1, 2)).m1.y(), 0.f, 1e-3f);
+  EXPECT_NEAR(staged_position(block(3, 1, 2)).m1.y(), 2.1f, 1e-3f);
+}
+
+TEST_F(FrameInterpolationTest, ARouletteThatTurnedTooFarStaysAsItIs) {
+  run_frame(roulette(60.f, 12, 11));
+  // Another picture has gone by in between.
+  run_frame(roulette(10.f, 14, 13));
+  EXPECT_TRUE(m_textures.empty());
+  for (size_t draw = 0; draw < 4; ++draw) {
+    EXPECT_NEAR(staged_position(block(draw, 0, 2)).m1.y(), roulette(10.f, 0, 0)[draw].slots[0].m1.y(), 1e-6f);
+  }
+}
+
+TEST_F(FrameInterpolationTest, OtherPanesMayExchangeTheirPictures) {
+  // The second item goes to the first one's place, while both slide in: no drum.
+  const auto slots = [](HashType first, HashType second, float y) {
+    return std::vector<Draw>{
+        {.texture = first, .slots = {translation(0.f, y + 60.f, 0.f)}, .source = 0x1000, .flat = true},
+        {.texture = second, .slots = {translation(0.f, y, 0.f)}, .source = 0x1200, .flat = true}};
+  };
+  run_frame(slots(11, 12, 0.f));
+  run_frame(slots(13, 11, 20.f));
+  EXPECT_NEAR(staged_position(block(0, 0, 2)).m1.w(), 70.f, 1e-3f);
+  EXPECT_NEAR(staged_position(block(1, 0, 2)).m1.w(), 10.f, 1e-3f);
+  EXPECT_TRUE(m_textures.empty());
 }
 
 TEST_F(FrameInterpolationTest, LookAlikesKeepTheirPlaceInMemory) {

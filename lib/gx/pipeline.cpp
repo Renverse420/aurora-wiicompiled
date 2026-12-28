@@ -130,9 +130,12 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
     pass.SetBindGroup(1, resources.uniformBindGroup, 1, &uniformOffset);
     state.uniformOffset = uniformOffset;
   }
-  if (data.textureBindGroup != nullptr && data.textureBindGroup != state.textureBindGroup) {
-    wgpuRenderPassEncoderSetBindGroup(pass.Get(), 2, data.textureBindGroup, 0, nullptr);
-    state.textureBindGroup = data.textureBindGroup;
+  const WGPUBindGroup blendedTextures =
+      data.blendedDraw < g_blendedTextures.size() ? g_blendedTextures[data.blendedDraw] : nullptr;
+  const WGPUBindGroup textures = blendedTextures != nullptr ? blendedTextures : data.textureBindGroup;
+  if (textures != nullptr && textures != state.textureBindGroup) {
+    wgpuRenderPassEncoderSetBindGroup(pass.Get(), 2, textures, 0, nullptr);
+    state.textureBindGroup = textures;
   }
   if (data.indexCount != 0 && !state.indexBufferBound) {
     // Bound whole once per pass; each draw selects its range with firstIndex.

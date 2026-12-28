@@ -6,6 +6,7 @@
 #include "../gfx/recording.hpp"
 #include "../gfx/temporal.hpp"
 #include "scene_motion.hpp"
+#include "turning_drum.hpp"
 
 // Guest matrices really do carry NaN/Inf, and the isfinite guards here keep them
 // out of the MatchEdge sort. Needs -fno-finite-math-only (see runtime/CMakeLists.txt).
@@ -38,6 +39,7 @@ std::atomic_bool g_frameInterpolationBlending{false};
 
 thread_local std::span<const uint32_t> g_blendedBlocks;
 thread_local std::span<const uint32_t> g_blendedVertices;
+thread_local std::span<const WGPUBindGroup> g_blendedTextures;
 
 namespace {
 static Module Log("aurora::gx::interp");
@@ -202,6 +204,7 @@ struct FrameTransformEntry {
   bool solid = false;
   // For DLSS: where to write its rows (in the mapped storage staging, null without).
   uint8_t* motionRows = nullptr;
+  WGPUBindGroup textures = nullptr;
 };
 
 struct Quaternion {
@@ -1323,6 +1326,163 @@ void pair_panes(const std::vector<uint8_t>& currentMatched, const std::vector<ui
   }
 }
 
+// A pane of a drum (turning_drum.hpp) that turned so far since the previous frame that its panes handed on their
+// pictures.
+struct HandedPane {
+  static constexpr uint32_t None = UINT32_MAX;
+
+  uint32_t draw = 0;
+  // The same pane in the previous frame, whose picture it shows until then.
+  uint32_t before = 0;
+  // The picture that goes from the upper pane to the lower one: who had it in the previous frame, and who has it now.
+  uint32_t giver = None;
+  uint32_t taker = None;
+  bool upper = false;
+  // How tall a fully open side is, and how far this pane is off the middle of its side at most.
+  float height = 0.f;
+  float beside = 0.f;
+  DrumTurn turn;
+};
+std::vector<HandedPane> s_handedPanes;
+
+// Whether a 2D draw is not turned.
+bool upright(const Mat3x4<float>& pose) noexcept {
+  const float limit = 1e-4f * pose.m0.x();
+  return pose.m0.x() > 0.f && std::abs(pose.m0.y()) <= limit && std::abs(pose.m1.x()) <= limit;
+}
+
+// Finds the drums whose panes handed on their pictures. A pane is the same as in the previous frame for pair_panes, but
+// not for what it shows: that would go back to where it came from. These panes get no partner. Those of a drum that is
+// understood are in s_handedPanes, and the others just are where they are in this frame.
+void find_turning_drums(std::vector<size_t>& partners) {
+  struct Pane {
+    uint32_t draw = 0;
+    uint32_t before = 0;
+  };
+  static std::vector<Pane> panes;
+  static std::vector<Pane> changed;
+  s_handedPanes.clear();
+  panes.clear();
+  changed.clear();
+  for (size_t draw = 0; draw < s_currentFrameTransforms.size(); ++draw) {
+    const auto& entry = s_currentFrameTransforms[draw];
+    if (!entry.flat || entry.owned || entry.source == 0 || partners[draw] >= s_previousFrameTransforms.size()) {
+      continue;
+    }
+    const auto& before = s_previousFrameTransforms[partners[draw]];
+    if (before.source != entry.source || before.sourceDraw != entry.sourceDraw ||
+        before.identity.combined != entry.identity.combined || entry.transform.indexedMatrices ||
+        before.transform.indexedMatrices || !upright(entry.transform.position) || !upright(before.transform.position)) {
+      continue;
+    }
+    const Pane pane{.draw = static_cast<uint32_t>(draw), .before = static_cast<uint32_t>(partners[draw])};
+    panes.push_back(pane);
+    if (before.identity.texture != entry.identity.texture) {
+      changed.push_back(pane);
+    }
+  }
+  const auto now = [](const Pane& pane) -> const Mat3x4<float>& {
+    return s_currentFrameTransforms[pane.draw].transform.position;
+  };
+  const auto then = [](const Pane& pane) -> const Mat3x4<float>& {
+    return s_previousFrameTransforms[pane.before].transform.position;
+  };
+  // One above the other.
+  const auto same_column = [](const Mat3x4<float>& a, const Mat3x4<float>& b) {
+    return std::abs(a.m0.w() - b.m0.w()) <= 0.5f && std::abs(a.m0.x() - b.m0.x()) <= 0.01f * a.m0.x();
+  };
+  const auto sides_of = [](const Mat3x4<float>& upper, const Mat3x4<float>& lower, float height) {
+    return DrumSides{.upper = {.open = upper.m1.y() / height, .middle = upper.m1.w()},
+                     .lower = {.open = lower.m1.y() / height, .middle = lower.m1.w()}};
+  };
+  for (const auto& one : changed) {
+    for (const auto& other : panes) {
+      const bool isAbove = now(one).m1.w() > now(other).m1.w();
+      const auto& upper = isAbove ? one : other;
+      const auto& lower = isAbove ? other : one;
+      const auto& upperNow = s_currentFrameTransforms[upper.draw];
+      const auto& lowerNow = s_currentFrameTransforms[lower.draw];
+      if (upper.draw == lower.draw || partners[upper.draw] == SIZE_MAX || partners[lower.draw] == SIZE_MAX ||
+          upperNow.identity.combined != lowerNow.identity.combined || !same_column(now(upper), now(lower)) ||
+          !same_column(then(upper), then(lower)) || !(now(upper).m1.w() > now(lower).m1.w()) ||
+          !(then(upper).m1.w() > then(lower).m1.w())) {
+        continue;
+      }
+      // How tall a fully open side is. A picture is square then: other panes above each other are not.
+      const float height = std::hypot(now(upper).m1.y(), now(lower).m1.y());
+      if (!(std::abs(height - now(upper).m0.x()) <= 0.04f * height)) {
+        continue;
+      }
+      const auto before = sides_of(then(upper), then(lower), height);
+      const auto after = sides_of(now(upper), now(lower), height);
+      if (!DrumTurn::fit(before) || !DrumTurn::fit(after)) {
+        continue;
+      }
+      // One of the two may show the same as before, if two pictures in a row are alike. It may also have turned farther
+      // than that, past pictures that nobody knows.
+      const auto& upperBefore = s_previousFrameTransforms[upper.before];
+      const auto& lowerBefore = s_previousFrameTransforms[lower.before];
+      const bool handsOn = upperBefore.identity.texture == lowerNow.identity.texture;
+      if (!handsOn && (upperBefore.identity.texture == upperNow.identity.texture ||
+                       lowerBefore.identity.texture == lowerNow.identity.texture)) {
+        continue;
+      }
+      const auto turn = handsOn ? DrumTurn::between(before, after) : std::nullopt;
+      // What lies on a side goes with it, such as the background of its picture.
+      const auto lies_on = [&](const Pane& pane, const Pane& side) {
+        const auto close = [height](const Mat3x4<float>& a, const Mat3x4<float>& b, float distance) {
+          return std::abs(a.m1.y() - b.m1.y()) <= 0.01f * height && std::abs(a.m1.w() - b.m1.w()) <= distance / 4.f;
+        };
+        return s_currentFrameTransforms[pane.draw].transform.viewportIdentity ==
+                   s_currentFrameTransforms[side.draw].transform.viewportIdentity &&
+               same_column(now(pane), now(side)) && same_column(then(pane), then(side)) &&
+               close(now(pane), now(side), now(upper).m1.w() - now(lower).m1.w()) &&
+               close(then(pane), then(side), then(upper).m1.w() - then(lower).m1.w());
+      };
+      const size_t first = s_handedPanes.size();
+      for (const auto& pane : panes) {
+        const bool onUpper = lies_on(pane, upper);
+        if (!onUpper && !lies_on(pane, lower)) {
+          continue;
+        }
+        partners[pane.draw] = SIZE_MAX;
+        if (!turn) {
+          continue;
+        }
+        const auto& side = onUpper ? upper : lower;
+        // It is off the middle by most where the other side is fully open.
+        const float otherBefore = onUpper ? before.lower.open : before.upper.open;
+        const float otherAfter = onUpper ? after.lower.open : after.upper.open;
+        const float other = std::max(otherBefore, otherAfter);
+        const float off =
+            otherAfter >= otherBefore ? now(pane).m1.w() - now(side).m1.w() : then(pane).m1.w() - then(side).m1.w();
+        constexpr float Closed = 0.05f;
+        s_handedPanes.push_back({
+            .draw = pane.draw,
+            .before = pane.before,
+            .upper = onUpper,
+            .height = height,
+            .beside = other > Closed ? off / other : 0.f,
+            .turn = *turn,
+        });
+      }
+      const auto handed = std::span{s_handedPanes}.subspan(first);
+      for (auto& giver : handed) {
+        const auto& given = s_previousFrameTransforms[giver.before].identity;
+        const auto taker = std::ranges::find_if(handed, [&](const HandedPane& pane) {
+          const auto& taken = s_currentFrameTransforms[pane.draw].identity;
+          return !pane.upper && pane.taker == HandedPane::None && taken.combined == given.combined &&
+                 taken.texture == given.texture;
+        });
+        if (giver.upper && taker != handed.end()) {
+          giver.giver = taker->giver = giver.before;
+          giver.taker = taker->taker = taker->draw;
+        }
+      }
+    }
+  }
+}
+
 // Pairs draws that look alike, each in the order of its matrix's place, with the one whose matrix was closest by: what
 // has several places for its matrices and changes between them has these next to each other. If two are as close, that
 // does not tell which one it was.
@@ -1928,6 +2088,94 @@ bool write_blended_blocks(std::span<const float> weights, size_t extraPictures, 
   }
   return !movingDraws.empty();
 }
+
+// Adds the panes in s_handedPanes to what write_blended_blocks made. Returns whether there are any.
+bool write_handed_panes(std::span<const float> weights, size_t extraPictures, bool changesFrame, ByteBuffer& uniforms,
+                        size_t alignment, std::vector<uint32_t>& copies, std::vector<WGPUBindGroup>& textures) {
+  if (s_handedPanes.empty() || s_previousBlocks.draws.size() != s_previousFrameTransforms.size()) {
+    return false;
+  }
+  static FieldBlender fields;
+  fields.clear();
+  const size_t draws = s_blocks.draws.size();
+  for (const auto& pane : s_handedPanes) {
+    const auto& entry = s_currentFrameTransforms[pane.draw];
+    const auto& last = s_previousFrameTransforms[pane.before];
+    const auto& block = s_blocks.draws[pane.draw];
+    const auto& lastBlock = s_previousBlocks.draws[pane.before];
+    const auto alike = [&](const FrameTransformEntry& other, const RecordedBlock& otherBlock) {
+      return other.identity.pipeline == entry.identity.pipeline && otherBlock.size == block.size;
+    };
+    // Its picture changes its colors on the way from the upper pane to the lower one.
+    const bool given = pane.giver != HandedPane::None &&
+                       alike(s_previousFrameTransforms[pane.giver], s_previousBlocks.draws[pane.giver]) &&
+                       alike(s_currentFrameTransforms[pane.taker], s_blocks.draws[pane.taker]);
+    FieldBlender::Changes changes;
+    if (given) {
+      const auto& from = s_previousBlocks.draws[pane.giver];
+      const auto& to = s_blocks.draws[pane.taker];
+      changes = fields.compare(s_blocks.fields[to.fields], s_previousBlocks.bytes.data() + from.offset,
+                               s_blocks.bytes.data() + to.offset, s_previousBlocks.steps_of(from),
+                               s_blocks.steps_of(to), true, true);
+    }
+    const bool knowsLast = alike(last, lastBlock) && last.textures != nullptr;
+    alignas(16) std::array<uint8_t, MaxUniformSize> scratch;
+    // Puts the pane as it is at `moment` into the scratch block. Returns the textures of the previous frame if it still
+    // has those.
+    const auto write_state = [&](float moment) -> WGPUBindGroup {
+      const bool handedOn = moment >= pane.turn.handover();
+      const RecordedBlock* base = &block;
+      const uint8_t* bytes = s_blocks.bytes.data();
+      if (!handedOn && pane.upper && given) {
+        // The picture that is on its way, as the lower pane has it.
+        base = &s_blocks.draws[pane.taker];
+      } else if (!handedOn) {
+        base = &lastBlock;
+        bytes = s_previousBlocks.bytes.data();
+      }
+      std::memcpy(scratch.data(), bytes + base->offset, block.size);
+      if (given && handedOn != pane.upper) {
+        fields.write(changes, bytes + base->offset, moment, scratch.data(), nullptr);
+      }
+      const auto sides = pane.turn.at(moment);
+      const auto& side = pane.upper ? sides.upper : sides.lower;
+      const auto& other = pane.upper ? sides.lower : sides.upper;
+      const auto between = [moment](float from, float to) { return from + (to - from) * moment; };
+      Mat3x4<float> position = entry.transform.position;
+      position.m0.w() = between(last.transform.position.m0.w(), position.m0.w());
+      position.m1.y() = side.open * pane.height;
+      position.m1.w() = side.middle + pane.beside * other.open;
+      position.m2.w() = between(last.transform.position.m2.w(), position.m2.w());
+      std::memcpy(scratch.data() + base->positionOffset + base->currentMatrix * sizeof(position), &position,
+                  sizeof(position));
+      return !handedOn && last.identity.texture != entry.identity.texture ? last.textures : nullptr;
+    };
+    // The frame itself has its own textures and no others.
+    if (changesFrame) {
+      write_state(std::max(weights.back(), pane.turn.handover()));
+      std::memcpy(uniforms.data() + block.stagedOffset, scratch.data(), block.size);
+    }
+    const size_t begin = AURORA_ALIGN(uniforms.size(), alignment);
+    const size_t each = AURORA_ALIGN(size_t{block.size}, alignment);
+    const size_t end = begin + each * extraPictures;
+    if (extraPictures == 0 || (!uniforms.owned() && end + MaxUniformSize > uniforms.capacity())) {
+      continue;
+    }
+    uniforms.append_uninitialized(end - uniforms.size());
+    for (size_t picture = 0; picture < extraPictures; ++picture) {
+      const float moment = knowsLast ? weights[picture] : std::max(weights[picture], pane.turn.handover());
+      const WGPUBindGroup lastTextures = write_state(moment);
+      const size_t offset = begin + picture * each;
+      std::memcpy(uniforms.data() + offset, scratch.data(), block.size);
+      copies[picture * draws + pane.draw] = static_cast<uint32_t>(offset);
+      if (lastTextures != nullptr) {
+        textures.resize(draws * extraPictures, nullptr);
+        textures[picture * draws + pane.draw] = lastTextures;
+      }
+    }
+  }
+  return true;
+}
 } // namespace
 
 void describe_scene_motion(gfx::temporal::Frame& frame) noexcept {
@@ -1968,15 +2216,18 @@ void finalize_frame_interpolation() noexcept {
   ByteBuffer vertices;
   std::vector<uint32_t> blockCopies;
   std::vector<uint32_t> vertexCopies;
-  finalize_frame_interpolation({}, uniforms, 1, blockCopies, vertices, vertexCopies);
+  std::vector<WGPUBindGroup> textures;
+  finalize_frame_interpolation({}, uniforms, 1, blockCopies, vertices, vertexCopies, textures);
 }
 
 bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& uniforms, size_t alignment,
                                   std::vector<uint32_t>& blockCopies, ByteBuffer& vertices,
-                                  std::vector<uint32_t>& vertexCopies) noexcept {
+                                  std::vector<uint32_t>& vertexCopies, std::vector<WGPUBindGroup>& textures) noexcept {
   s_views.clear();
+  s_handedPanes.clear();
   blockCopies.clear();
   vertexCopies.clear();
+  textures.clear();
   // A picture this close to the end of the frame is the frame.
   constexpr float EndWeight = 0.998f;
   const size_t extraPictures = weights.empty() ? 0 : weights.size() - 1;
@@ -2371,6 +2622,9 @@ bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
     }
   }
   matchGroups(s_currentStableTransformIndices, s_previousStableTransformIndices, true);
+  if (blending) {
+    find_turning_drums(currentToPrevious);
+  }
   s_diagPlaced.store(placedDraws, std::memory_order_relaxed);
 
   s_perspectiveMatches = 0;
@@ -2947,6 +3201,8 @@ bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
     if (blending) {
       moves = write_blended_blocks(weights, extraPictures, changesFrame, currentToPrevious, preparedTransforms,
                                    preparedPairs, origins, uniforms, alignment, blockCopies, vertices, vertexCopies);
+      moves =
+          write_handed_panes(weights, extraPictures, changesFrame, uniforms, alignment, blockCopies, textures) || moves;
     }
   }
   // The index maps are emptied node-preservingly by the next
@@ -3076,6 +3332,7 @@ uint32_t record_interpolation_draw(const InterpolatedDraw& draw,
       .owned = draw.owned,
       .vertices = draw.vertices,
       .solid = draw.solid,
+      .textures = draw.textures,
   });
   if (!draw.owned) {
     s_currentTransformIndices[identity.combined].push_back(currentTransformIndex);

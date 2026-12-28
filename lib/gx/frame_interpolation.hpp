@@ -74,6 +74,8 @@ struct InterpolatedDraw {
   bool flat = false;
   // Its quads belong to objects, and follow with record_interpolation_quad.
   bool owned = false;
+  // What it is textured with.
+  WGPUBindGroup textures = nullptr;
 };
 
 namespace detail {
@@ -107,6 +109,8 @@ constexpr uint32_t NoBlendedCopy = UINT32_MAX;
 extern thread_local std::span<const uint32_t> g_blendedBlocks;
 // The same for its vertices.
 extern thread_local std::span<const uint32_t> g_blendedVertices;
+// The same for its textures, null for those that it has in the frame.
+extern thread_local std::span<const WGPUBindGroup> g_blendedTextures;
 
 // Counts guest frames that missed their retrace, for the diagnostics.
 void report_producer_paced(bool paced) noexcept;
@@ -118,13 +122,14 @@ void set_step_retraces(uint32_t retraces) noexcept;
 // `blending`: pictures in between may be wanted of the frame that starts.
 void begin_frame_interpolation(bool blending) noexcept;
 // Once the frame is recorded. `weights` are the moments its pictures show, 0 the previous frame and 1 this one, in
-// order; beyond 1 everything goes on as it did. Appends the blocks of all but the last to `uniforms`, the frame's staging, and puts their places into
-// `blockCopies`: those of the first picture, then those of the next. The last picture is the frame itself: its own blocks
-// are changed, unless it shows the frame's end. The same goes for the vertices of quads that belong to objects. Returns
-// false if all these pictures are the same.
+// order; beyond 1 everything goes on as it did. Appends the blocks of all but the last to `uniforms`, the frame's
+// staging, and puts their places into `blockCopies`: those of the first picture, then those of the next. The last
+// picture is the frame itself: its own blocks are changed, unless it shows the frame's end. The same goes for the
+// vertices of quads that belong to objects. In `textures` are those of the previous frame that a draw still has in a
+// picture, or null, in the same order; it is empty if there are none. Returns false if all these pictures are the same.
 bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& uniforms, size_t alignment,
                                   std::vector<uint32_t>& blockCopies, ByteBuffer& vertices,
-                                  std::vector<uint32_t>& vertexCopies) noexcept;
+                                  std::vector<uint32_t>& vertexCopies, std::vector<WGPUBindGroup>& textures) noexcept;
 // Without pictures in between.
 void finalize_frame_interpolation() noexcept;
 // Fills the observability snapshot behind aurora_get_frame_interpolation_diagnostics.

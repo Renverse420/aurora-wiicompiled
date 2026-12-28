@@ -265,6 +265,7 @@ struct FramePacket {
   std::vector<BlendedPicture> pictures;
   std::vector<uint32_t> blendedBlocks;
   std::vector<uint32_t> blendedVertices;
+  std::vector<WGPUBindGroup> blendedTextures;
 };
 
 } // namespace aurora::gfx::detail

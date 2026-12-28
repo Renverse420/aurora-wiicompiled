@@ -759,16 +759,16 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       const auto kind = surface_kind();
       cache.blendedDraw = record_interpolation_draw(
           InterpolatedDraw{
-              .identity = make_interpolation_draw_identity(draw_geometry_signature(vertices, vtxCount, vtxStride),
-                                                           xxh3_hash(cache.pipelineRef, drawShape),
-                                                           xxh3_hash(cache.bindGroups.textureBindGroup),
-                                                           usage.topologySignature),
+              .identity = make_interpolation_draw_identity(
+                  draw_geometry_signature(vertices, vtxCount, vtxStride), xxh3_hash(cache.pipelineRef, drawShape),
+                  xxh3_hash(cache.bindGroups.textureBindGroup), usage.topologySignature),
               .projection = projection,
               .usedPnMtxMask = usage.mask,
               .vertices = vtxCount,
               .solid = kind.opaque && kind.writesDepth,
               .flat = flat,
               .owned = owner != 0,
+              .textures = cache.bindGroups.textureBindGroupHandle,
           },
           InterpolatedUniformLayout{
               .sourceUniformData = uniformData,
