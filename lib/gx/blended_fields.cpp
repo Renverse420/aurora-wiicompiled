@@ -116,7 +116,7 @@ void FieldBlender::add(size_t offset, std::span<const float> before, std::span<c
 
 FieldBlender::Changes FieldBlender::compare(const BlendedFields& fields, const uint8_t* previous,
                                             const uint8_t* current, std::span<const float> lastSteps,
-                                            std::span<float> steps, bool directions) {
+                                            std::span<float> steps, bool directions, bool sameTextures) {
   const auto first = static_cast<uint32_t>(m_changes.size());
   for (size_t i = 0; i < fields.floatsUsed; ++i) {
     const auto [offset, count] = fields.floats[i];
@@ -135,10 +135,15 @@ FieldBlender::Changes FieldBlender::compare(const BlendedFields& fields, const u
     auto before = read_matrix(previous + matrix.offset);
     const auto after = read_matrix(current + matrix.offset);
     constexpr size_t RowFloats = 4;
-    for (size_t row = 0; row < MatrixFloats / RowFloats; ++row) {
+    constexpr size_t Rows = MatrixFloats / RowFloats;
+    std::array<bool, Rows> heldRows{};
+    // Another picture has its own size and place on the surface: a whole flash after a quarter of one that is mirrored
+    // on all sides. Only what looks like the same movement goes on.
+    bool ownPlace = false;
+    for (size_t row = 0; row < Rows; ++row) {
       float* const from = before.data() + row * RowFloats;
       const float* const to = after.data() + row * RowFloats;
-      bool held = false;
+      bool& held = heldRows[row];
       if (row < StepsPerMatrix) {
         // The third component of coordinates is 1, so both of the last columns shift the picture.
         const float place = from[3] + (matrix.coordinates ? from[2] : 0.f);
@@ -154,8 +159,15 @@ FieldBlender::Changes FieldBlender::compare(const BlendedFields& fields, const u
         steps[number] = step;
         held = number < lastSteps.size() && std::abs(step) > PictureStep &&
                std::abs(lastSteps[number]) < std::abs(step) * RestingShare;
+        if (matrix.coordinates && !sameTextures) {
+          ownPlace = ownPlace || std::abs(step) > PictureStep || std::abs(to[0] - from[0]) > PictureStep ||
+                     std::abs(to[1] - from[1]) > PictureStep;
+        }
       }
-      add(matrix.offset + row * RowFloats * sizeof(float), {from, RowFloats}, {to, RowFloats}, held);
+    }
+    for (size_t row = 0; row < Rows && !ownPlace; ++row) {
+      add(matrix.offset + row * RowFloats * sizeof(float), {before.data() + row * RowFloats, RowFloats},
+          {after.data() + row * RowFloats, RowFloats}, heldRows[row]);
     }
   }
 

@@ -39,13 +39,13 @@ public:
   explicit Texture(uint8_t period, bool coordinates = true) {
     m_fields.add_texture_matrix({.offset = 0, .period = {period, period}, .coordinates = coordinates});
   }
-  Mat3x4<float> next(const Mat3x4<float>& matrix, float weight = 0.5f) {
+  Mat3x4<float> next(const Mat3x4<float>& matrix, float weight = 0.5f, bool samePicture = true) {
     const auto current = bytes_of(matrix);
     auto block = current;
     if (!m_last.empty()) {
       FieldBlender blender;
       std::array<float, 2> steps{NAN, NAN};
-      const auto changes = blender.compare(m_fields, m_last.data(), current.data(), m_steps, steps, true);
+      const auto changes = blender.compare(m_fields, m_last.data(), current.data(), m_steps, steps, true, samePicture);
       blender.write(changes, current.data(), weight, block.data(), nullptr);
       m_steps = steps;
     }
@@ -110,6 +110,23 @@ TEST(FieldBlenderTest, AheadOfTheFrameAPictureOfAnAnimationIsTheNewOne) {
   EXPECT_NEAR(running.next(shifted(0.2f, 0.f), 1.5f).m0.w(), 0.25f, 1e-6f);
 }
 
+TEST(FieldBlenderTest, AnotherPictureHasItsOwnSizeAndPlace) {
+  // The whole of a flash, and then a quarter of the next one, mirrored on all sides.
+  Texture flash{2};
+  flash.next(shifted(0.f, 0.f, 1.f));
+  const auto shown = flash.next(shifted(0.f, 0.f, 2.f), 0.5f, false);
+  EXPECT_FLOAT_EQ(shown.m0.x(), 2.f);
+  EXPECT_FLOAT_EQ(shown.m1.y(), 2.f);
+  // The next one at another place, and larger while it stays the same.
+  EXPECT_FLOAT_EQ(flash.next(shifted(0.25f, 0.f, 2.f), 0.5f, false).m0.w(), 0.25f);
+  EXPECT_FLOAT_EQ(flash.next(shifted(0.25f, 0.f, 2.5f), 0.5f, true).m0.x(), 2.25f);
+  // Water flows on while its pictures change.
+  Texture water{1};
+  water.next(shifted(0.f, 0.01f, 4.f));
+  water.next(shifted(0.f, 0.02f, 4.f));
+  EXPECT_NEAR(water.next(shifted(0.f, 0.03f, 4.f), 0.5f, false).m1.w(), 0.025f, 1e-6f);
+}
+
 TEST(FieldBlenderTest, NumbersThatAreNoneStayWhatTheyAre) {
   Texture texture{1};
   texture.next(shifted(std::numeric_limits<float>::infinity(), 0.25f));
@@ -142,7 +159,7 @@ std::pair<Light, bool> between(const LitBlock& before, const LitBlock& after) {
   const auto current = bytes_of(after);
   auto block = current;
   FieldBlender blender;
-  const auto changes = blender.compare(fields, previous.data(), current.data(), {}, {}, true);
+  const auto changes = blender.compare(fields, previous.data(), current.data(), {}, {}, true, true);
   blender.write(changes, current.data(), 0.5f, block.data(), nullptr);
   const auto shown = read<LitBlock>(block, 0);
   return {shown.lights[0], std::memcmp(&shown.lights[1], &after.lights[1], sizeof(Light)) != 0};
@@ -174,7 +191,7 @@ TEST(FieldBlenderTest, WritesTheSameIntoBothPlaces) {
   const auto previous = bytes_of(std::array<float, 5>{9.f, 9.f, 1.f, 2.f, 9.f});
   const auto current = bytes_of(std::array<float, 5>{0.f, 0.f, 3.f, 6.f, 0.f});
   FieldBlender blender;
-  const auto changes = blender.compare(fields, previous.data(), current.data(), {}, {}, true);
+  const auto changes = blender.compare(fields, previous.data(), current.data(), {}, {}, true, true);
   auto block = current;
   auto staged = current;
   blender.write(changes, current.data(), 0.25f, block.data(), staged.data());

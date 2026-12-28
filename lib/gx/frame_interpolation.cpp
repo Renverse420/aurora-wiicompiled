@@ -1723,8 +1723,9 @@ bool write_blended_blocks(std::span<const float> weights, size_t extraPictures, 
       const uint8_t* const previousBytes = s_previousBlocks.bytes.data() + before.offset;
       const uint8_t* const currentBytes = s_blocks.bytes.data() + block.offset;
       const bool spins = !entry.owned && turned(current, prepared, preparedPairs);
+      const bool sameTextures = s_previousFrameTransforms[partner].identity.texture == entry.identity.texture;
       moving.fields = fields.compare(description, previousBytes, currentBytes, s_previousBlocks.steps_of(before),
-                                     s_blocks.steps_of(block), !spins);
+                                     s_blocks.steps_of(block), !spins, sameTextures);
       moving.firstReflection = static_cast<uint32_t>(reflections.size());
       for (size_t i = 0; spins && !current.indexedMatrices && i < description.textureMatricesUsed; ++i) {
         const auto& matrix = description.textureMatrices[i];

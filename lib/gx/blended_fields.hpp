@@ -60,9 +60,10 @@ public:
 
   void clear() noexcept;
   // `steps` receives the texture steps of this frame; `lastSteps` are those of the frame before, or empty. Without
-  // `directions` the reflections stay as they are.
+  // `directions` the reflections stay as they are. `sameTextures`: the draw shows the pictures of the last frame, and
+  // not the next ones of an animation.
   Changes compare(const BlendedFields& fields, const uint8_t* previous, const uint8_t* current,
-                  std::span<const float> lastSteps, std::span<float> steps, bool directions);
+                  std::span<const float> lastSteps, std::span<float> steps, bool directions, bool sameTextures);
   // Writes the state at `weight` into `block`, a copy of `current`, and into `staged` if that is given.
   void write(const Changes& changes, const uint8_t* current, float weight, uint8_t* block,
              uint8_t* staged) const noexcept;
