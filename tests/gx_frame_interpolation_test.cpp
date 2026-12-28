@@ -713,6 +713,57 @@ TEST_F(FrameInterpolationTest, NewParticlesLeaveTheWheelsAlone) {
   expect_corners(particle(2, -50.f, -105.f, -520.f).corners, 5, 0, 2);
 }
 
+TEST_F(FrameInterpolationTest, WhatHasAPlaceWasNoEffectInTheViewsSpace) {
+  // The camera goes 60 units forward and a kart ahead 80, always. Effects without a name are drawn with the same quad:
+  // most of them as the camera sees them, with one matrix that says nothing. A ring around the kart has its own.
+  const auto view = translation(0.f, 0.f, 0.f);
+  const auto effect = [&](const Mat3x4<float>& pose, uint64_t source) {
+    return Draw{.geometry = 4, .slots = {pose}, .source = source};
+  };
+  const auto frame = [&](float way, size_t effects, float ring) {
+    std::vector<Draw> draws{{.geometry = 2, .slots = {translation(3000.f, 0.f, way - 900.f)}},
+                            {.geometry = 2, .slots = {translation(3000.f, 0.f, way - 1900.f)}},
+                            {.geometry = 3, .slots = {translation(0.f, 0.f, -500.f - way / 3.f)}}};
+    draws.insert(draws.end(), effects, effect(view, 0x1000));
+    if (ring != 0.f) {
+      draws.push_back(effect(translation(0.f, 40.f, ring), 0x5000));
+    }
+    return draws;
+  };
+  run_frame(frame(0.f, 3, 0.f));
+  // One effect is over, and the ring is new: it comes with the kart.
+  run_frame(frame(60.f, 2, -520.f));
+  EXPECT_NEAR(staged_position(block(5, 0, 2)).m2.w(), -510.f, 1e-2f);
+  EXPECT_NEAR(staged_position(block(5, 0, 2)).m1.w(), 40.f, 1e-2f);
+  // Another one is over. The ring is still the ring.
+  run_frame(frame(120.f, 1, -540.f));
+  EXPECT_NEAR(staged_position(block(4, 0, 2)).m2.w(), -530.f, 1e-2f);
+  EXPECT_NEAR(staged_position(block(4, 0, 2)).m1.w(), 40.f, 1e-2f);
+  // And with nothing else to be mistaken for: an effect ends where another ring begins.
+  run_frame({effect(view, 0x1000)});
+  run_frame({effect(translation(0.f, 40.f, -500.f), 0x1000)});
+  EXPECT_NEAR(staged_position(block(0, 0, 2)).m2.w(), -500.f, 1e-2f);
+}
+
+TEST_F(FrameInterpolationTest, NewParticlesDoNotComeFromTheCamera) {
+  // As above, with stars that are new beside the ring, and a snowflake that is new right in front of the camera.
+  const auto view = translation(0.f, 0.f, 0.f);
+  const auto effect = [&](const Mat3x4<float>& pose) { return Draw{.geometry = 4, .slots = {pose}}; };
+  const auto course = [](float z) { return Draw{.geometry = 2, .slots = {translation(3000.f, 0.f, z)}}; };
+  const auto kart = [](float z) { return Draw{.geometry = 3, .slots = {translation(0.f, 0.f, z)}}; };
+  run_frame({course(-900.f), course(-1900.f), kart(-500.f), effect(view), effect(view)});
+  run_frame(
+      {course(-840.f),
+       course(-1840.f),
+       kart(-520.f),
+       effect(view),
+       effect(translation(0.f, 40.f, -500.f)),
+       {.geometry = 7, .slots = {view}, .quads = {particle(1, 0.f, 60.f, -480.f), particle(2, 20.f, 0.f, -100.f)}}},
+      {0.25f, 1.f});
+  expect_corners(particle(1, 0.f, 60.f, -465.f).corners, 5, 0, 2, 0);
+  expect_corners(particle(2, 20.f, 0.f, -145.f).corners, 5, 0, 2, 1);
+}
+
 TEST_F(FrameInterpolationTest, ParticlesOnTheScreenAreFollowedToo) {
   // Puffs of mist on a 2D layer, in one draw as long as they have the same color. Another one appears before them, and
   // the camera moves behind.

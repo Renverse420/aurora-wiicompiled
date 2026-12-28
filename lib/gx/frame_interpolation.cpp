@@ -1190,10 +1190,31 @@ bool moved_on(const FrameTransformSnapshot& previous, const FrameTransformSnapsh
   return within_motion_gate(previous.indexedMatrices->position[slot], current.indexedMatrices->position[slot]);
 }
 
+// Whether a draw's vertices are given as the camera sees them, as those of most effects are. Its matrix does nothing
+// then, and says nothing about where it is.
+bool in_view_space(const Mat3x4<float>& pose) noexcept {
+  const std::array<const Vec4<float>*, 3> rows{&pose.m0, &pose.m1, &pose.m2};
+  for (size_t r = 0; r < rows.size(); ++r) {
+    for (size_t c = 0; c < 4; ++c) {
+      if ((*rows[r])[c] != (r == c ? 1.0f : 0.0f)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Whether one of two draws of the scene is an effect of that kind, and the other has a place of its own. They are not
+// the same, however alike they look.
+bool different_spaces(const FrameTransformEntry& previous, const FrameTransformEntry& current) noexcept {
+  return !current.flat && !previous.transform.indexedMatrices && !current.transform.indexedMatrices &&
+         in_view_space(previous.transform.position) != in_view_space(current.transform.position);
+}
+
 // Whether a draw can be what another one was in the previous frame.
 bool continues(const FrameTransformEntry& previous, const FrameTransformEntry& current) noexcept {
   if (!current.flat) {
-    return moved_on(previous.transform, current.transform);
+    return !different_spaces(previous, current) && moved_on(previous.transform, current.transform);
   }
   if (previous.transform.indexedMatrices || current.transform.indexedMatrices) {
     return false;
@@ -1209,9 +1230,10 @@ bool continues(const FrameTransformEntry& previous, const FrameTransformEntry& c
 // Whether a matrix has a name (object_matrix), and not just a place in memory.
 bool has_name(uint64_t source) noexcept { return (source & ObjectMatrix) != 0; }
 
-// Whether two draws belong to known objects that are not the same.
+// Whether two draws are known not to belong to the same object.
 bool different_objects(const FrameTransformEntry& previous, const FrameTransformEntry& current) noexcept {
-  return has_name(previous.source) && has_name(current.source) && previous.source != current.source;
+  return (has_name(previous.source) && has_name(current.source) && previous.source != current.source) ||
+         different_spaces(previous, current);
 }
 
 // A draw whose matrix has a name or a known place in memory.
@@ -2789,7 +2811,8 @@ bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
                                        ? prepared.indexedPairOffsets[first_slot(entry.transform.usedMatrixMask)]
                                        : kNoPreparedPair)
                                 : prepared.nonIndexedPairOffset;
-      if (!entry.flat && offset != kNoPreparedPair && preparedPairs[offset].valid) {
+      if (!entry.flat && offset != kNoPreparedPair && preparedPairs[offset].valid &&
+          !in_view_space(preparedPairs[offset].current)) {
         parts.add(entry.transform.viewportIdentity, preparedPairs[offset].previous, preparedPairs[offset].current);
       }
     }
