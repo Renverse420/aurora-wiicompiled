@@ -80,6 +80,9 @@ private:
 
 void initialize();
 void shutdown();
+// Called on the worker after each piece of work, and about every millisecond without any.
+using BetweenWorkCallback = void (*)() noexcept;
+void set_between_work_callback(BetweenWorkCallback callback) noexcept;
 
 void enqueue_begin_frame(uint64_t frameId, WorkCallback work);
 void enqueue_encode_pass(uint64_t frameId, uint32_t passIndex, WorkCallback work);

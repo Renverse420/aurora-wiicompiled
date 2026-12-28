@@ -78,6 +78,9 @@ bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures
 // And these for the render worker: how long the first picture of a frame took to prepare, pictures that were left out
 // because it was too late for them, and frames that were shown as they are.
 void report_preparation(uint64_t nanos) noexcept;
+// The frame producer has waited this long for a frame slot. The render worker keeps those until their pictures are
+// shown.
+void report_frame_slot_wait(uint64_t nanos) noexcept;
 void report_skipped_picture() noexcept;
 void report_plain_frame() noexcept;
 // After another rate was set, on any thread.
@@ -89,6 +92,13 @@ void note_picture_done(uint32_t number) noexcept;
 bool is_picture_done(uint32_t number) noexcept;
 // Waits like wait_until, and looks after the graphics card meanwhile.
 void wait_for_picture(uint32_t number, uint64_t deadlineNanos) noexcept;
+// For the render worker between its work: asks how far the graphics card is, as long as a picture isn't known to be
+// done.
+void look_after_pictures() noexcept;
+// A picture was handed over, and the display had it wait this long. Render worker.
+void report_picture_wait(uint64_t waitNanos, uint64_t latestNanos) noexcept;
+// Whether the last picture came too late because the display's queue is full. One left out makes room. Once.
+bool take_display_full() noexcept;
 
 // steady_clock time in nanoseconds, the clock present schedules are expressed in.
 uint64_t now_nanos() noexcept;

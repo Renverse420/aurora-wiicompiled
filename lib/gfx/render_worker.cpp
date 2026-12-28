@@ -19,6 +19,7 @@ std::atomic_bool g_running = false;
 std::atomic_size_t g_pendingItems = 0;
 std::thread::id g_workerThreadId;
 std::atomic<ProducerWaitCallback> g_producerWaitCallback = nullptr;
+std::atomic<BetweenWorkCallback> g_betweenWorkCallback = nullptr;
 
 void complete_sync(const std::shared_ptr<SyncState>& sync) {
   if (!sync) {
@@ -51,12 +52,14 @@ void worker_main(std::stop_token token) {
       if (closed || token.stop_requested()) {
         break;
       }
-      continue;
+    } else {
+      run(*item);
+      if (item->type == ItemType::Shutdown) {
+        break;
+      }
     }
-
-    run(*item);
-    if (item->type == ItemType::Shutdown) {
-      break;
+    if (const auto callback = g_betweenWorkCallback.load(std::memory_order_acquire)) {
+      callback();
     }
   }
 
@@ -332,6 +335,10 @@ bool synchronize_for(std::chrono::microseconds timeout) {
 }
 
 bool is_worker_thread() noexcept { return g_workerThreadId == std::this_thread::get_id(); }
+
+void set_between_work_callback(BetweenWorkCallback callback) noexcept {
+  g_betweenWorkCallback.store(callback, std::memory_order_release);
+}
 
 bool is_idle() noexcept { return g_pendingItems.load(std::memory_order_acquire) == 0; }
 

@@ -475,6 +475,7 @@ void initialize() {
   }
 
   render_worker::initialize();
+  render_worker::set_between_work_callback(presentation::look_after_pictures);
   // This appears to take a while and blocks the render thread for periods of time
   // render_worker::set_event_pump([] {
   //   if (g_instance) {
@@ -723,6 +724,7 @@ size_t acquire_frame_slot() {
       const auto waitDuration = PresentClock::now() - waitStart;
       const double waitMs = std::chrono::duration<double, std::milli>{waitDuration}.count();
       TracyPlot("aurora: frameSlotWaitMs", waitMs);
+      presentation::report_frame_slot_wait(duration_ns(waitDuration));
       return *slot;
     }
 

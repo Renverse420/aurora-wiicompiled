@@ -102,7 +102,11 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
   if (blendedVertices != NoBlendedCopy) {
     immediateData.vtxStart = blendedVertices;
   }
-  if (g_drawsWithoutCopiesAreStill && blendedBlock == NoBlendedCopy && blendedVertices == NoBlendedCopy) {
+  // The frame's own picture is drawn while the frame is still being recorded: which draws get copies for the pictures
+  // before it is not known yet, only which ones can. Those have moved since the last of them.
+  const bool mayHaveCopies = g_blendedBlocks.empty() && g_blendedVertices.empty() && data.blendedDraw != UINT32_MAX;
+  if (g_drawsWithoutCopiesAreStill && blendedBlock == NoBlendedCopy && blendedVertices == NoBlendedCopy &&
+      !mayHaveCopies) {
     // Shown at its final place since the first picture of this frame.
     immediateData.motion = still_motion(immediateData.motion);
   }

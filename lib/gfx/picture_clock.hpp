@@ -90,9 +90,11 @@ public:
 
   // The game has completed a step at `completeNanos`. Pictures of it can be shown from `readyNanos` on. `usualNanos` is
   // the time from one step to the next if the game keeps up. Returns the pictures that lie in this step, in order: none
-  // if the display is slower than the game. Valid until the next call.
+  // if the display is slower than the game. Valid until the next call. `waitedNanos` is how long the game has waited
+  // for this playback so far, all in all: that is no part of its own pace. Taken for it, a short slowdown would never
+  // end, as the game would keep the pace of the playback, and the playback that of the game.
   std::span<const PlannedPicture> advance(uint64_t completeNanos, uint64_t readyNanos, uint64_t usualNanos,
-                                          const DisplayGrid& grid);
+                                          const DisplayGrid& grid, uint64_t waitedNanos = 0);
   void reset() noexcept;
 
   // From the completion of a step until its end is shown, on average.

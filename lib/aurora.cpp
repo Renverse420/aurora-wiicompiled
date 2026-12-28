@@ -791,6 +791,9 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
         }
         if (blockingPresent) {
           gfx::presentation::report_display_present_wait(surfaceWaitNanos);
+          if (planned != nullptr) {
+            gfx::presentation::report_picture_wait(surfaceWaitNanos, planned->latestNanos);
+          }
         }
 
         if (status) {
@@ -835,10 +838,12 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
     // Frame interpolation: the frame is shown several times, or once, or not at all, as gfx/picture_clock.hpp planned it.
     if (replay.planned) {
       preparedSince = std::max(replay.frame->completeNanos, s_lastPictureNanos);
-      // Whether a picture can still be shown when it should. If nothing was for a while, anything is better.
+      // Whether a picture can still be shown when it should. If nothing was for a while, the frame's own is better than
+      // nothing: that one is drawn in any case. Another would only cost the time that is missing.
       const auto in_time = [&](const gfx::BlendedPicture& picture, uint64_t spacing) {
         const uint64_t now = gfx::presentation::now_nanos();
-        return now <= picture.latestNanos + spacing / 4 || now > s_lastPictureNanos + 2 * spacing;
+        return now <= picture.latestNanos + spacing / 4 ||
+               (&picture == &replay.pictures.back() && now > s_lastPictureNanos + 2 * spacing);
       };
       const auto show = [&](wgpu::CommandEncoder& pictureEncoder, const gfx::BlendedPicture& picture, bool last,
                             bool shown) {
@@ -854,6 +859,11 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
                                            : schedule.intervalNanos;
       };
       for (size_t i = 0; i + 1 < pictures.size(); ++i) {
+        if (gfx::presentation::take_display_full()) {
+          // Each would wait for the one before it to be shown, and be late itself. Without this one there is room.
+          gfx::presentation::record_skipped_slot(true);
+          continue;
+        }
         if (!in_time(pictures[i], spacing_after(i))) {
           gfx::presentation::record_skipped_slot(false);
           gfx::presentation::report_skipped_picture();
@@ -976,8 +986,8 @@ void end_frame_gx(imgui::DrawData imguiDrawData) noexcept {
     }
     pictureInterval = generated != 0 ? schedule.intervalNanos / groupSize : 0;
     // Without other pictures the native frame holds a steady phase on the retrace grid.
-    const bool steadyNative =
-        slots == 0 && gfx::temporal::state().generatedFrames == 0 && schedule.intervalNanos != 0;
+    const bool steadyNative = slots == 0 && schedule.intervalNanos != 0 &&
+                              (gx::frame_interpolation_fps() == 0 || gfx::temporal::state().generatedFrames == 0);
     if (grid) {
       uint64_t presentAt = 0;
       // A frame with nothing on screen yet shows its native image at once, so lateness never blanks it.

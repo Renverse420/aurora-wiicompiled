@@ -154,7 +154,7 @@ void PictureClock::wait_for(uint64_t readyNanos, uint64_t& next, const DisplayGr
 }
 
 std::span<const PlannedPicture> PictureClock::advance(uint64_t completeNanos, uint64_t readyNanos, uint64_t usualNanos,
-                                                      const DisplayGrid& grid) {
+                                                      const DisplayGrid& grid, uint64_t waitedNanos) {
   m_pictures.clear();
   if (usualNanos == 0 || grid.periodNanos == 0) {
     reset();
@@ -164,7 +164,7 @@ std::span<const PlannedPicture> PictureClock::advance(uint64_t completeNanos, ui
   if (m_running && (readyNanos > m_show + LongestPause || m_show > readyNanos + LongestPause)) {
     reset();
   }
-  const double step = m_pace.note(completeNanos, usualNanos);
+  const double step = m_pace.note(completeNanos - waitedNanos, usualNanos);
 
   m_pull = 0;
   if (grid.free && m_slack.settled()) {

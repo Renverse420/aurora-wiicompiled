@@ -21,6 +21,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -85,6 +86,7 @@ constexpr double MaxDisplayCredit = 2.0;
 constexpr double AdmitDisplayCredit = 0.75;
 double g_displayCredit = MaxDisplayCredit;
 uint64_t g_displayCreditAt = 0;
+bool g_displayFull = false;
 
 // Native present offset (see native_present_deadline). Render worker only.
 // Three seconds at 60 Hz: the game does a few ms of extra scene work about once a second, so the
@@ -299,6 +301,13 @@ void report_display_present_wait(uint64_t waitNanos) noexcept {
   }
 }
 
+void report_picture_wait(uint64_t waitNanos, uint64_t latestNanos) noexcept {
+  const uint64_t period = window::refresh_period_nanos();
+  g_displayFull = period != 0 && waitNanos > period / 2 && now_nanos() > latestNanos;
+}
+
+bool take_display_full() noexcept { return std::exchange(g_displayFull, false); }
+
 bool display_shows_interpolation(uint64_t intervalNanos) noexcept {
   const uint64_t period = window::refresh_period_nanos();
   return period == 0 || intervalNanos == 0 || period * 20 < intervalNanos * 19;
@@ -488,6 +497,8 @@ void note_picture(bool inTime) noexcept {
 struct SubmittedPicture {
   uint64_t submitNanos = 0;
   uint64_t latestNanos = 0;
+  // The last time somebody asked and it was not done.
+  uint64_t waitingNanos = 0;
   std::atomic_uint64_t doneNanos = 0;
 };
 constexpr uint32_t SubmittedPictures = 16;
@@ -495,6 +506,19 @@ std::array<SubmittedPicture, SubmittedPictures> g_submitted{};
 uint32_t g_submittedCount = 0;
 uint32_t g_finishedCount = 0;
 uint64_t g_lastDoneNanos = 0;
+uint64_t g_lastLookNanos = 0;
+
+// The graphics card's progress only shows when somebody asks.
+void look_at_pictures() noexcept {
+  g_lastLookNanos = now_nanos();
+  webgpu::g_instance.ProcessEvents();
+  for (uint32_t number = g_finishedCount; number != g_submittedCount; ++number) {
+    auto& picture = g_submitted[number % SubmittedPictures];
+    if (picture.doneNanos.load(std::memory_order_acquire) == 0) {
+      picture.waitingNanos = g_lastLookNanos;
+    }
+  }
+}
 
 // Looks at the pictures that are done, in order.
 void collect_finished_pictures() noexcept {
@@ -505,13 +529,15 @@ void collect_finished_pictures() noexcept {
       return;
     }
     g_pictureWork.note(done - std::min(std::max(picture.submitNanos, g_lastDoneNanos), done));
-    note_picture(done <= picture.latestNanos);
+    // Done in time, or perhaps so: nobody has seen it unfinished after its time.
+    note_picture(done <= picture.latestNanos || picture.waitingNanos <= picture.latestNanos);
     g_lastDoneNanos = done;
     ++g_finishedCount;
   }
 }
 
 PictureClock g_pictureClock;
+std::atomic_uint64_t g_slotWaitNanos = 0;
 // How far ahead of the clock the pictures are, in steps.
 std::atomic<float> g_picturesAhead = 0.f;
 std::atomic<double> g_pictureDelay = 0.0;
@@ -522,6 +548,8 @@ struct PictureTimes {
   // How long before it is shown a picture has to be handed over at the latest, and at the earliest.
   uint64_t latestLead = 0;
   uint64_t earliestLead = 0;
+  // How much later than that still counts as in time.
+  uint64_t tolerance = 0;
 };
 
 // The wanted time between two pictures, 0 without frame interpolation. `stepNanos` is the time between two frames.
@@ -568,8 +596,9 @@ PictureTimes picture_times(uint64_t spacingNanos) noexcept {
     }
   }
   if (blocking && refresh != 0) {
-    // Its rate is known, but not its phase.
-    return {.grid = {.periodNanos = refresh, .spacingNanos = std::max(spacing, refresh)}};
+    // Its rate is known, but not its phase. That moves, as the rate is never quite what it is said to be, and with it
+    // how long a picture waits. Beyond half a period one is left out (report_picture_wait).
+    return {.grid = {.periodNanos = refresh, .spacingNanos = std::max(spacing, refresh)}, .tolerance = refresh / 2};
   }
   return {.grid = {.periodNanos = spacing, .spacingNanos = spacing, .free = true}};
 }
@@ -596,8 +625,9 @@ bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures
   pictures.clear();
   const auto schedule = present_schedule();
   const bool rhythm = schedule.baseNanos != 0 && schedule.intervalNanos != 0;
+  const uint64_t waited = g_slotWaitNanos.load(std::memory_order_relaxed);
   if (rhythm) {
-    g_stepNanos.store(static_cast<uint64_t>(g_stepPace.note(completeNanos, schedule.intervalNanos)),
+    g_stepNanos.store(static_cast<uint64_t>(g_stepPace.note(completeNanos - waited, schedule.intervalNanos)),
                       std::memory_order_relaxed);
   } else {
     // Black screens and the start have none.
@@ -612,12 +642,11 @@ bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures
   const float ahead = g_picturesAhead.load(std::memory_order_relaxed);
   const auto times = picture_times(wanted_spacing(schedule.intervalNanos));
   const uint64_t ready = completeNanos + g_preparation.nanos() + g_pictureWork.nanos() + times.latestLead;
-  for (const auto& planned :
-       g_pictureClock.advance(completeNanos, ready, schedule.intervalNanos, times.grid)) {
+  for (const auto& planned : g_pictureClock.advance(completeNanos, ready, schedule.intervalNanos, times.grid, waited)) {
     pictures.push_back({
         .showNanos = planned.showNanos,
         .presentNanos = planned.showNanos - times.earliestLead,
-        .latestNanos = planned.showNanos - times.latestLead,
+        .latestNanos = planned.showNanos - times.latestLead + times.tolerance,
         .weight = planned.weight + ahead,
     });
   }
@@ -627,6 +656,8 @@ bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures
 }
 
 void report_preparation(uint64_t nanos) noexcept { g_preparation.note(nanos); }
+
+void report_frame_slot_wait(uint64_t nanos) noexcept { g_slotWaitNanos.fetch_add(nanos, std::memory_order_relaxed); }
 
 void report_skipped_picture() noexcept { note_picture(false); }
 
@@ -648,6 +679,7 @@ uint32_t note_picture_submitted(uint64_t latestNanos) noexcept {
   auto& picture = g_submitted[g_submittedCount % SubmittedPictures];
   picture.submitNanos = now_nanos();
   picture.latestNanos = latestNanos;
+  picture.waitingNanos = 0;
   picture.doneNanos.store(0, std::memory_order_release);
   return g_submittedCount++;
 }
@@ -657,8 +689,7 @@ void note_picture_done(uint32_t number) noexcept {
 }
 
 bool is_picture_done(uint32_t number) noexcept {
-  // The graphics card's progress only shows when somebody asks.
-  webgpu::g_instance.ProcessEvents();
+  look_at_pictures();
   return g_submitted[number % SubmittedPictures].doneNanos.load(std::memory_order_acquire) != 0;
 }
 
@@ -669,6 +700,14 @@ void wait_for_picture(uint32_t number, uint64_t deadlineNanos) noexcept {
     wait_until(now_nanos() + Look);
   }
   wait_until(deadlineNanos);
+}
+
+void look_after_pictures() noexcept {
+  constexpr uint64_t Look = 500'000;
+  if (g_finishedCount != g_submittedCount && now_nanos() >= g_lastLookNanos + Look) {
+    look_at_pictures();
+    collect_finished_pictures();
+  }
 }
 
 uint64_t now_nanos() noexcept {
@@ -837,12 +876,14 @@ void aurora_set_frame_interpolation_ahead(float steps) {
 uint32_t aurora_get_interpolated_picture_rate() {
   using namespace aurora::gfx::presentation;
   constexpr uint64_t Second = 1'000'000'000;
-  if (!blends_pictures()) {
+  // Once: the render worker may change it at any time.
+  const uint32_t stride = g_pictureBudget.stride();
+  if (stride == 0 || !blends_pictures()) {
     return 0;
   }
   const uint64_t refresh = aurora::window::refresh_period_nanos();
   const uint64_t spacing = wanted_spacing(step_nanos());
-  const uint64_t shown = std::max(spacing, refresh) * g_pictureBudget.stride();
+  const uint64_t shown = std::max(spacing, refresh) * stride;
   return static_cast<uint32_t>((Second + shown / 2) / shown);
 }
 

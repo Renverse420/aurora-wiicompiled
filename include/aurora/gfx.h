@@ -198,6 +198,8 @@ typedef struct {
 
 // Whether there is an NVIDIA card in use on Direct3D 12, so that DLSS can be offered.
 bool aurora_dlss_possible();
+// The same, and at least one of NVIDIA's libraries is there.
+bool aurora_dlss_installed();
 // Take effect with the next frame. With Super Resolution the picture is always as large as in the window.
 void aurora_set_dlss_mode(AuroraDlssMode mode);
 AuroraDlssMode aurora_get_dlss_mode();

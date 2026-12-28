@@ -995,6 +995,10 @@ uint32_t aurora_get_dlss_expected_generated_frames() {
 
 bool aurora_dlss_possible() { return aurora::webgpu::dlss::possible(); }
 
+bool aurora_dlss_installed() {
+  return aurora::webgpu::dlss::installed(aurora::webgpu::g_backendType, aurora::webgpu::g_adapterInfo.vendorID);
+}
+
 void aurora_get_dlss_info(AuroraDlssInfo* info) {
   using namespace aurora::gfx::temporal;
   if (info == nullptr) {

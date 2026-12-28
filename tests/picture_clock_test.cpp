@@ -228,6 +228,45 @@ TEST(PictureClock, TheDisplaysOwnClockMayDrift) {
   EXPECT_EQ(clock.stalls(), 0u);
 }
 
+// The game can only begin a frame when one of three slots is free, and those are kept until their pictures are shown.
+// Returns the steps a second at the end, after `slow` steps that took `slowWork`.
+double steps_after_slowdown(double hertz, size_t slow, uint64_t slowWork, bool tellsWaits) {
+  PictureClock clock;
+  const auto grid = display(hertz);
+  constexpr size_t Steps = 1500;
+  constexpr size_t Slots = 3;
+  constexpr uint64_t Work = 7'000'000;
+  std::vector<uint64_t> completed;
+  std::vector<uint64_t> lastShown;
+  uint64_t before = Start;
+  uint64_t due = Start;
+  uint64_t waited = 0;
+  for (size_t i = 0; i < Steps; ++i) {
+    uint64_t begun = before;
+    if (i >= Slots && lastShown[i - Slots] > begun) {
+      waited += lastShown[i - Slots] - begun;
+      begun = lastShown[i - Slots];
+    }
+    // With the retrace, or at once if that has passed.
+    const uint64_t start = std::max(before, due);
+    due = start + Step;
+    before = std::max(start, begun) + (i >= 300 && i < 300 + slow ? slowWork : Work);
+    completed.push_back(before);
+    const auto pictures = clock.advance(before, before + 3'000'000, Step, grid, tellsWaits ? waited : 0);
+    lastShown.push_back(pictures.empty() ? before : pictures.back().showNanos);
+  }
+  return 600.0 / (static_cast<double>(completed.back() - completed[Steps - 601]) / 1e9);
+}
+
+TEST(PictureClock, AShortSlowdownEnds) {
+  for (const double hertz : {75.0, 120.0, 144.0, 165.0, 240.0, 360.0}) {
+    EXPECT_NEAR(steps_after_slowdown(hertz, 4, 26'000'000, true), 60.0, 0.3) << hertz;
+    EXPECT_NEAR(steps_after_slowdown(hertz, 90, 33'000'000, true), 60.0, 0.3) << hertz;
+  }
+  // What the waits are told for.
+  EXPECT_LT(steps_after_slowdown(165.0, 4, 26'000'000, false), 58.0);
+}
+
 TEST(PictureClock, ALongPauseStartsAnew) {
   PictureClock clock;
   const auto grid = display(165.0);
