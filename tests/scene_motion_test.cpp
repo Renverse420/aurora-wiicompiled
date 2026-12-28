@@ -219,6 +219,122 @@ TEST(SceneMotion, NoticesACameraThatLooksElsewhere) {
   }
 }
 
+// A kart in view space: its body, its driver, and four wheels that turn about their axles. All of it moved since the
+// previous frame, and is drawn `scale` times as large.
+class PartsAroundTest : public ::testing::Test {
+protected:
+  using Place = PartsAround::Place;
+
+  static Affine turned(double degrees, const std::array<double, 3>& about, char axis) {
+    const double angle = degrees * std::numbers::pi / 180.0;
+    const double c = std::cos(angle);
+    const double s = std::sin(angle);
+    Affine out;
+    if (axis == 'x') {
+      out.rows = {{{1, 0, 0, 0}, {0, c, -s, 0}, {0, s, c, 0}}};
+    } else {
+      out.rows = {{{c, 0, s, 0}, {0, 1, 0, 0}, {-s, 0, c, 0}}};
+    }
+    for (size_t r = 0; r < 3; ++r) {
+      out.rows[r][3] = about[r] - (out.rows[r][0] * about[0] + out.rows[r][1] * about[1] + out.rows[r][2] * about[2]);
+    }
+    return out;
+  }
+  void add(const Affine& toPrevious, const Place& place, float scale) {
+    const auto now = placed(0.f, scale, place[0], place[1], place[2]);
+    m_parts.add(0, toPrevious.after(Affine::from(now)).to_float(), now);
+  }
+  // `kart` leads to where the kart was.
+  void add_kart(const Affine& kart, double wheelsTurn, float scale = 1.f) {
+    const auto at = [scale](float x, float y, float z) {
+      return Place{x * scale, -100.f + y * scale, -600.f + z * scale};
+    };
+    add(kart, at(0.f, 0.f, 0.f), scale);
+    add(kart, at(10.f, 40.f, 5.f), scale);
+    for (const float z : {-55.f, 45.f}) {
+      for (const float x : {-50.f, 50.f}) {
+        const auto place = at(x, -15.f, z);
+        add(kart.after(turned(wheelsTurn, {place[0], place[1], place[2]}, 'x')), place, scale);
+      }
+    }
+  }
+  static void expect_place(const std::optional<Affine>& motion, const Place& now, const std::array<double, 3>& before,
+                           double tolerance = 1e-2) {
+    ASSERT_TRUE(motion.has_value());
+    for (size_t r = 0; r < 3; ++r) {
+      const auto& m = motion->rows[r];
+      EXPECT_NEAR(m[0] * now[0] + m[1] * now[1] + m[2] * now[2] + m[3], before[r], tolerance);
+    }
+  }
+  static std::array<double, 3> moved(const Affine& motion, const Place& at) {
+    std::array<double, 3> out{};
+    for (size_t r = 0; r < 3; ++r) {
+      const auto& m = motion.rows[r];
+      out[r] = m[0] * at[0] + m[1] * at[1] + m[2] * at[2] + m[3];
+    }
+    return out;
+  }
+
+  PartsAround m_parts;
+  // The camera goes 120 units forward.
+  Affine m_camera{{{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, -120}}}};
+};
+
+TEST_F(PartsAroundTest, AFlameFollowsTheKartAndNotAWheel) {
+  // The kart turns a little against the camera, and its wheels turn a lot. The flame is right behind one of them.
+  const auto kart = turned(3.0, {0.0, -100.0, -600.0}, 'y');
+  const Place flame{-50.f, -105.f, -535.f};
+  for (const double wheels : {5.0, 30.0, 60.0, 140.0}) {
+    m_parts.clear();
+    add_kart(kart, wheels);
+    expect_place(m_parts.motion_at(0, flame, &m_camera), flame, moved(kart, flame));
+  }
+}
+
+TEST_F(PartsAroundTest, AKartThatHasGrownReachesFurther) {
+  const auto kart = turned(2.0, {0.0, -100.0, -600.0}, 'y');
+  const Place flame{52.f, -190.f, -240.f};
+  add_kart(kart, 30.0);
+  EXPECT_FALSE(m_parts.motion_at(0, flame, &m_camera).has_value());
+  m_parts.clear();
+  add_kart(kart, 30.0, 2.2f);
+  expect_place(m_parts.motion_at(0, flame, &m_camera), flame, moved(kart, flame));
+}
+
+TEST_F(PartsAroundTest, WhatSpinsAloneOnlyTellsWhereItWent) {
+  // A shell with something in its trail: that goes along, but does not circle around it.
+  const Place shell{0.f, -100.f, -600.f};
+  Affine way;
+  way.rows = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 40}}};
+  add(way.after(turned(35.0, {shell[0], shell[1], shell[2]}, 'y')), shell, 1.f);
+  const Place trail{0.f, -100.f, -550.f};
+  expect_place(m_parts.motion_at(0, trail, &m_camera), trail, {0.0, -100.0, -510.0});
+  // Without a camera too.
+  m_parts.clear();
+  add(way.after(turned(35.0, {shell[0], shell[1], shell[2]}, 'y')), shell, 1.f);
+  expect_place(m_parts.motion_at(0, trail, nullptr), trail, {0.0, -100.0, -510.0});
+}
+
+TEST_F(PartsAroundTest, EveryKartHasItsOwnParts) {
+  // Side by side, one faster than the other.
+  Affine slow;
+  slow.rows = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 10}}};
+  Affine fast;
+  fast.rows = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 40}}};
+  add_kart(slow, 40.0);
+  for (const auto& [x, y, z] :
+       {Place{150.f, -100.f, -600.f}, Place{160.f, -60.f, -595.f}, Place{100.f, -115.f, -555.f}}) {
+    add(fast, {x, y, z}, 1.f);
+  }
+  const Place left{-20.f, -105.f, -540.f};
+  const Place right{120.f, -105.f, -540.f};
+  expect_place(m_parts.motion_at(0, left, &m_camera), left, {-20.0, -105.0, -530.0});
+  expect_place(m_parts.motion_at(0, right, &m_camera), right, {120.0, -105.0, -500.0});
+  // In another view there is nothing.
+  EXPECT_FALSE(m_parts.motion_at(1, left, &m_camera).has_value());
+  EXPECT_FALSE(m_parts.motion_at(0, {-2000.f, 0.f, -4000.f}, &m_camera).has_value());
+}
+
 // The vertex shader finds the place in a picture shown between two frames by blending the two clip positions.
 TEST(SceneMotion, PicturesInBetweenBlendBeforeTheDivision) {
   const auto projection = perspective(0.8f, 1.8f);

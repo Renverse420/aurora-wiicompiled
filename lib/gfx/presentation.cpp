@@ -621,6 +621,13 @@ bool usually_several_pictures() noexcept {
   return blends_pictures() && spacing * 3 < step * 2;
 }
 
+uint32_t step_retraces() noexcept {
+  // Between one and two of them, at 60 Hz as at 50. The schedule's interval may itself be two. More than two would be a
+  // game that nearly stands still.
+  constexpr uint64_t LongestSingle = 29'000'000;
+  return step_nanos() > LongestSingle ? 2 : 1;
+}
+
 bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures) {
   pictures.clear();
   const auto schedule = present_schedule();

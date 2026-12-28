@@ -2602,12 +2602,13 @@ TEST_F(GXInterpolationTest, AnOwnerCountsForTheNextQuadOnly) {
   EXPECT_EQ(quads[0].first, 5u);
 }
 
-TEST_F(GXInterpolationTest, OnlyTheScenesQuadsAreOwned) {
+TEST_F(GXInterpolationTest, QuadsOnTheScreenAreOwnedAsWell) {
   scene(GX_ORTHOGRAPHIC);
   GXSetVertexOwner(5);
   quad();
   decode_fifo(capture_fifo());
-  EXPECT_TRUE(aurora::gfx::testing::ownedQuads.empty());
+  ASSERT_EQ(aurora::gfx::testing::ownedQuads.size(), 1u);
+  EXPECT_EQ(aurora::gfx::testing::ownedQuads[0].first, 5u);
   // Without interpolation nothing is said at all.
   enable(false);
   capture_fifo();

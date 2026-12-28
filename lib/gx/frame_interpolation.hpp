@@ -111,6 +111,10 @@ extern thread_local std::span<const uint32_t> g_blendedVertices;
 // Counts guest frames that missed their retrace, for the diagnostics.
 void report_producer_paced(bool paced) noexcept;
 
+// How long the game takes for a step, in retraces: 2 at 30 FPS, where everything goes twice as far within one. For the
+// frames that are finalized from now on.
+void set_step_retraces(uint32_t retraces) noexcept;
+
 // `blending`: pictures in between may be wanted of the frame that starts.
 void begin_frame_interpolation(bool blending) noexcept;
 // Once the frame is recorded. `weights` are the moments its pictures show, 0 the previous frame and 1 this one, in

@@ -339,9 +339,18 @@ uint32_t s_perspectiveMatches = 0;
 uint32_t s_previousInterpolationFps = 0;
 
 constexpr float kMinimumScale = 1.0e-5f;
-constexpr float kMaximumTranslationPerFrame = 1500.0f;
+// Within one retrace. See maximum_translation.
+constexpr float kMaximumTranslationPerRetrace = 1500.0f;
+uint32_t s_stepRetraces = 1;
+
 // The same for the 2D layers, whose screen is 608 to 832 units wide.
-constexpr float kMaximumFlatTranslation = 160.0f;
+constexpr float kMaximumFlatTranslationPerRetrace = 160.0f;
+
+// How far something can have gone since the previous frame. What went further was put elsewhere.
+float maximum_translation(bool flat = false) noexcept {
+  return (flat ? kMaximumFlatTranslationPerRetrace : kMaximumTranslationPerRetrace) *
+         static_cast<float>(s_stepRetraces);
+}
 // Cosines of half the angle between two rotations: 90 degrees, from where on a part counts as spinning, and 168, from
 // where on there is no telling which way it went.
 constexpr float kMinimumQuaternionDot = 0.70710678f;
@@ -519,7 +528,7 @@ bool within_raw_motion_gate(const Mat3x4<float>& previous, const Mat3x4<float>& 
   const float dx = current.m0.w() - previous.m0.w();
   const float dy = current.m1.w() - previous.m1.w();
   const float dz = current.m2.w() - previous.m2.w();
-  return dx * dx + dy * dy + dz * dz <= kMaximumTranslationPerFrame * kMaximumTranslationPerFrame;
+  return dx * dx + dy * dy + dz * dz <= maximum_translation() * maximum_translation();
 }
 
 // At least two axes keep a usable scale: a flattened matrix (a shadow projected onto the ground)
@@ -538,15 +547,15 @@ bool blendable_degenerate(const Mat3x4<float>& matrix) noexcept {
 }
 
 // The teleport gate: a pair is interpolable when either its raw translation change or its
-// rotation-compensated one stays under kMaximumTranslationPerFrame. Without the compensation, every
+// rotation-compensated one stays under maximum_translation(). Without the compensation, every
 // distant object froze into duplicate frames whenever the camera turned quickly.
 bool within_motion_gate(const Mat3x4<float>& previous, const Mat3x4<float>& current) noexcept {
-  constexpr float Gate = kMaximumTranslationPerFrame * kMaximumTranslationPerFrame;
+  const float gate = maximum_translation() * maximum_translation();
   const float dx = current.m0.w() - previous.m0.w();
   const float dy = current.m1.w() - previous.m1.w();
   const float dz = current.m2.w() - previous.m2.w();
   const float raw = dx * dx + dy * dy + dz * dz;
-  if (raw <= Gate) {
+  if (raw <= gate) {
     return true;
   }
   if (!std::isfinite(raw)) {
@@ -568,7 +577,7 @@ bool within_motion_gate(const Mat3x4<float>& previous, const Mat3x4<float>& curr
   std::array<float, 3> residual{};
   const float compensated = rotation_compensated_residual(previousRotation, currentRotation, previousTranslation,
                                                           currentTranslation, delta, residual);
-  return compensated <= Gate;
+  return compensated <= gate;
 }
 
 struct PreparedAffinePair {
@@ -673,14 +682,14 @@ PreparedAffinePair prepare_affine_pair(const Mat3x4<float>& previous,
   pair.quaternionDot = quaternionDot;
   // Unless the whole view does (see finalize_frame_interpolation), what turns that far does it in place.
   pair.turned = quaternionDot < kMinimumQuaternionDot;
-  constexpr float Gate = kMaximumTranslationPerFrame * kMaximumTranslationPerFrame;
+  const float gate = maximum_translation() * maximum_translation();
   if (!pair.turned && std::isfinite(residualSquared) && residualSquared < translationDeltaSquared) {
-    if (residualSquared > Gate) {
+    if (residualSquared > gate) {
       pair.reject = PreparedAffinePair::Reject::Moved;
       return pair;
     }
     pair.arc = true;
-  } else if (translationDeltaSquared > Gate) {
+  } else if (translationDeltaSquared > gate) {
     pair.reject = PreparedAffinePair::Reject::Moved;
     return pair;
   }
@@ -1045,6 +1054,8 @@ void report_producer_paced(bool paced) noexcept {
   }
 }
 
+void set_step_retraces(uint32_t retraces) noexcept { s_stepRetraces = std::max(retraces, 1u); }
+
 void begin_frame_interpolation(bool blending) noexcept {
   const uint32_t targetFps = frame_interpolation_fps();
   if (targetFps != s_previousInterpolationFps) {
@@ -1192,7 +1203,7 @@ bool continues(const FrameTransformEntry& previous, const FrameTransformEntry& c
   const float dx = to.m0.w() - from.m0.w();
   const float dy = to.m1.w() - from.m1.w();
   const float dz = to.m2.w() - from.m2.w();
-  return dx * dx + dy * dy + dz * dz <= kMaximumFlatTranslation * kMaximumFlatTranslation;
+  return dx * dx + dy * dy + dz * dz <= maximum_translation(true) * maximum_translation(true);
 }
 
 // Whether a matrix has a name (object_matrix), and not just a place in memory.
@@ -1366,9 +1377,9 @@ const ViewCamera* camera_of(const FrameTransformSnapshot& transform) noexcept {
 }
 
 void find_cameras(const std::vector<size_t>& partners) {
-  // A camera that is followed changes its speed gradually. A cannon starts within a frame.
+  // A camera that is followed changes its speed gradually. A cannon starts within a frame, with 500 units per retrace.
   constexpr double LargestGrowth = 3.0;
-  constexpr double LargestStart = 300.0;
+  const double largestStart = 450.0 * s_stepRetraces;
   s_previousCameras.swap(s_cameras);
   s_cameras.clear();
   for (size_t i = 0; i < s_currentFrameTransforms.size(); ++i) {
@@ -1404,8 +1415,8 @@ void find_cameras(const std::vector<size_t>& partners) {
       return known.viewport == camera.viewport && known.number == camera.number;
     });
     const double largest = before != s_previousCameras.end() && before->toPrevious
-                               ? before->step * LargestGrowth + LargestStart
-                               : kMaximumTranslationPerFrame;
+                               ? before->step * LargestGrowth + largestStart
+                               : maximum_translation();
     camera.cut = camera.step > largest || looks_elsewhere(camera.projection, *camera.toPrevious);
     if (camera.cut) {
       s_diagCuts.fetch_add(1, std::memory_order_relaxed);
@@ -1983,18 +1994,18 @@ bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
   // Quantizes a translation onto the matching grid. Cell size equals the gate distance,
   // so every acceptable pair lies within one cell along every axis.
   constexpr uint64_t kInvalidCell = std::numeric_limits<uint64_t>::max();
-  const auto translation_cell = [](const Mat3x4<float>& m) noexcept -> uint64_t {
+  const float inverseCell = 1.0f / maximum_translation();
+  const auto translation_cell = [inverseCell](const Mat3x4<float>& m) noexcept -> uint64_t {
     const float x = m.m0.w();
     const float y = m.m1.w();
     const float z = m.m2.w();
     if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
       return kInvalidCell;
     }
-    constexpr float kInverseCell = 1.0f / kMaximumTranslationPerFrame;
     constexpr int64_t kBias = int64_t{1} << 20;
-    const int64_t cx = static_cast<int64_t>(std::floor(x * kInverseCell)) + kBias;
-    const int64_t cy = static_cast<int64_t>(std::floor(y * kInverseCell)) + kBias;
-    const int64_t cz = static_cast<int64_t>(std::floor(z * kInverseCell)) + kBias;
+    const int64_t cx = static_cast<int64_t>(std::floor(x * inverseCell)) + kBias;
+    const int64_t cy = static_cast<int64_t>(std::floor(y * inverseCell)) + kBias;
+    const int64_t cz = static_cast<int64_t>(std::floor(z * inverseCell)) + kBias;
     // One cell of margin at each field edge so the +-1 neighbor arithmetic cannot borrow
     // into the next packed coordinate.
     if (cx < 1 || cy < 1 || cz < 1 || cx >= (kBias << 1) - 1 || cy >= (kBias << 1) - 1 ||
@@ -2548,7 +2559,7 @@ bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
       const auto& entry = s_currentFrameTransforms[draw];
       const auto& current = entry.transform;
       auto& prepared = preparedTransforms[draw];
-      if (entry.flat) {
+      if (entry.flat && !entry.owned) {
         const size_t partner = currentToPrevious[draw];
         if (partner < s_previousFrameTransforms.size() && continues(s_previousFrameTransforms[partner], entry)) {
           const auto& previous = s_previousFrameTransforms[partner].transform;
@@ -2560,7 +2571,7 @@ bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
         }
         continue;
       }
-      if (const auto* camera = camera_of(current); camera != nullptr && camera->cut) {
+      if (const auto* camera = entry.flat ? nullptr : camera_of(current); camera != nullptr && camera->cut) {
         continue;
       }
       if (entry.owned) {
@@ -2758,16 +2769,10 @@ bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
         }
       }
     }
-    // What has no past moves with what is next to it, as a part of a kart that comes into view does, or else stands
+    // What has no past moves with what is around it, as a part of a kart that comes into view does, or else stands
     // still in the world while the camera moves.
-    struct Carrier {
-      HashType viewport = 0;
-      std::array<float, 3> place{};
-      const Mat3x4<float>* previous = nullptr;
-      const Mat3x4<float>* current = nullptr;
-    };
-    static std::vector<Carrier> carriers;
-    carriers.clear();
+    static PartsAround parts;
+    parts.clear();
     const auto place_of = [](const Mat3x4<float>& pose) {
       return std::array<float, 3>{pose.m0.w(), pose.m1.w(), pose.m2.w()};
     };
@@ -2780,13 +2785,9 @@ bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
                                        ? prepared.indexedPairOffsets[first_slot(entry.transform.usedMatrixMask)]
                                        : kNoPreparedPair)
                                 : prepared.nonIndexedPairOffset;
-      if (entry.flat || offset == kNoPreparedPair || !preparedPairs[offset].valid || preparedPairs[offset].turned) {
-        continue;
+      if (!entry.flat && offset != kNoPreparedPair && preparedPairs[offset].valid) {
+        parts.add(entry.transform.viewportIdentity, preparedPairs[offset].previous, preparedPairs[offset].current);
       }
-      carriers.push_back({.viewport = entry.transform.viewportIdentity,
-                          .place = place_of(preparedPairs[offset].current),
-                          .previous = &preparedPairs[offset].previous,
-                          .current = &preparedPairs[offset].current});
     }
     struct Carried {
       size_t draw = 0;
@@ -2796,26 +2797,10 @@ bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
     // What led something new at `place` there, from this view to the previous one.
     const auto carried_from = [&](const FrameTransformSnapshot& transform,
                                   const std::array<float, 3>& place) -> std::optional<Affine> {
-      constexpr float Nearby = 250.0f;
-      float shortest = Nearby * Nearby;
-      const Carrier* nearest = nullptr;
-      for (const auto& carrier : carriers) {
-        const float dx = carrier.place[0] - place[0];
-        const float dy = carrier.place[1] - place[1];
-        const float dz = carrier.place[2] - place[2];
-        const float distance = dx * dx + dy * dy + dz * dz;
-        if (carrier.viewport == transform.viewportIdentity && distance < shortest) {
-          shortest = distance;
-          nearest = &carrier;
-        }
-      }
-      if (nearest != nullptr) {
-        if (const auto inverse = Affine::from(*nearest->current).inverse()) {
-          return Affine::from(*nearest->previous).after(*inverse);
-        }
-      }
       const auto* camera = camera_of(transform);
-      return camera != nullptr ? camera->toPrevious : std::nullopt;
+      const auto* view = camera != nullptr && camera->toPrevious ? &*camera->toPrevious : nullptr;
+      const auto motion = parts.motion_at(transform.viewportIdentity, place, view);
+      return motion || view == nullptr ? motion : std::optional{*view};
     };
     static std::vector<Carried> carried;
     carried.clear();
@@ -2845,7 +2830,9 @@ bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
     for (size_t i = 0; blending && i < s_blocks.quads.size(); ++i) {
       const auto& quad = s_blocks.quads[i];
       const auto& transform = s_currentFrameTransforms[quad.draw].transform;
-      const auto* camera = camera_of(transform);
+      // No camera sees the 2D layers.
+      const bool flat = s_currentFrameTransforms[quad.draw].flat;
+      const auto* camera = flat ? nullptr : camera_of(transform);
       auto& origin = origins.emplace_back(quad.corners);
       if (camera != nullptr && camera->cut) {
         continue;
@@ -2855,14 +2842,14 @@ bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
         const auto from = middle_of(before);
         const auto to = middle_of(quad.corners);
         const std::array<float, 3> way{to[0] - from[0], to[1] - from[1], to[2] - from[2]};
-        if (dot3(way, way) <= kMaximumTranslationPerFrame * kMaximumTranslationPerFrame) {
+        if (dot3(way, way) <= maximum_translation(flat) * maximum_translation(flat)) {
           origin = before;
           ++movedQuads;
           continue;
         }
       }
       ++bornQuads;
-      if (const auto toPrevious = carried_from(transform, middle_of(quad.corners))) {
+      if (const auto toPrevious = flat ? std::nullopt : carried_from(transform, middle_of(quad.corners))) {
         for (size_t corner = 0; corner < origin.size(); ++corner) {
           for (size_t axis = 0; axis < 3; ++axis) {
             const auto& row = toPrevious->rows[axis];
@@ -2874,7 +2861,6 @@ bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
     }
     s_diagQuads.store(movedQuads, std::memory_order_relaxed);
     s_diagNewQuads.store(bornQuads, std::memory_order_relaxed);
-    // The carriers point into preparedPairs, which grows from here on.
     for (const auto& [draw, toPrevious, projectionEntry] : carried) {
       const auto& current = s_currentFrameTransforms[draw].transform;
       auto& prepared = preparedTransforms[draw];

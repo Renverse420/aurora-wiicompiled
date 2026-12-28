@@ -569,6 +569,46 @@ TEST_F(FrameInterpolationTest, ACameraPutElsewhereCutsThePicture) {
   EXPECT_NEAR(staged_position(block(0, 0, 2)).m2.w(), -6380.f, 1e-2f);
 }
 
+TEST_F(FrameInterpolationTest, ACannonFromAStandingStartIsNoCut) {
+  const auto frame = [](float z) {
+    return std::vector<Draw>{{.geometry = 2, .slots = {translation(3000.f, 0.f, z)}},
+                             {.geometry = 3, .slots = {translation(0.f, 0.f, z)}}};
+  };
+  run_frame(frame(-9000.f));
+  run_frame(frame(-8980.f));
+  run_frame(frame(-8480.f));
+  EXPECT_NEAR(staged_position(block(0, 0, 2)).m2.w(), -8730.f, 1e-2f);
+}
+
+TEST_F(FrameInterpolationTest, EverythingGoesTwiceAsFarAtThirtyFramesPerSecond) {
+  // Fence posts that all look the same, and a cannon.
+  const auto frame = [](float z) {
+    std::vector<Draw> draws{{.geometry = 2, .slots = {translation(3000.f, 0.f, z)}}};
+    for (int post = 0; post < 2; ++post) {
+      draws.push_back({.geometry = 3,
+                       .slots = {translation(4000.f * static_cast<float>(post), 0.f, z)},
+                       .source = object_matrix(static_cast<uint32_t>(post + 1), 0)});
+    }
+    return draws;
+  };
+  const auto cannon = [&](float first, float second) {
+    run_frame({});
+    run_frame(frame(-20000.f));
+    run_frame(frame(-19760.f));
+    run_frame(frame(-19760.f + first));
+    const float start = staged_position(block(1, 0, 2)).m2.w();
+    run_frame(frame(-19760.f + first + second));
+    return std::pair{start, staged_position(block(1, 0, 2)).m2.w()};
+  };
+  const float z = -19760.f;
+  EXPECT_NEAR(cannon(1300.f, 1600.f).first, z + 1300.f, 1e-2f);
+  set_step_retraces(2);
+  const auto [start, further] = cannon(1300.f, 1600.f);
+  set_step_retraces(1);
+  EXPECT_NEAR(start, z + 650.f, 1e-2f);
+  EXPECT_NEAR(further, z + 1300.f + 800.f, 1e-2f);
+}
+
 TEST_F(FrameInterpolationTest, ParticlesAreFollowedOneByOne) {
   const auto view = translation(0.f, 0.f, 0.f);
   // Two in one draw. In the next frame the second is drawn first, on its own because it fades.
@@ -629,6 +669,66 @@ TEST_F(FrameInterpolationTest, NewParticlesComeOutOfWhatIsNear) {
             {0.25f, 1.f});
   expect_corners(particle(1, 0.f, 10.f, -415.f).corners, 3, 0, 2, 0);
   expect_corners(particle(2, -2000.f, 0.f, -4045.f).corners, 3, 0, 2, 1);
+}
+
+TEST_F(FrameInterpolationTest, NewParticlesLeaveTheWheelsAlone) {
+  // A kart that keeps its place ahead of the camera, and the flame of its exhaust, right behind a wheel that turned by
+  // 40 degrees. Its parts are drawn with a matrix each.
+  const auto wheel = [](float x, float z, float degrees) {
+    auto pose = rotation_z(degrees, x, -115.f, z);
+    std::swap(pose.m0, pose.m2); // Any axle will do: this one lies along x.
+    pose.m0 = {1.f, 0.f, 0.f, x};
+    const float radians = degrees * 3.14159265f / 180.f;
+    pose.m1 = {0.f, std::cos(radians), -std::sin(radians), -115.f};
+    pose.m2 = {0.f, std::sin(radians), std::cos(radians), z};
+    return pose;
+  };
+  const auto frame = [&](float course, float degrees, std::vector<Quad> flames) {
+    return std::vector<Draw>{{.geometry = 2, .slots = {translation(3000.f, 0.f, course)}},
+                             {.geometry = 3, .slots = {translation(0.f, -100.f, -600.f)}},
+                             {.geometry = 4, .slots = {translation(0.f, -60.f, -595.f)}},
+                             {.geometry = 5, .slots = {wheel(-50.f, -555.f, degrees)}},
+                             {.geometry = 6, .slots = {wheel(50.f, -555.f, degrees)}},
+                             {.geometry = 7, .slots = {translation(0.f, 0.f, 0.f)}, .quads = std::move(flames)}};
+  };
+  run_frame(frame(-9000.f, 0.f, {particle(1, -50.f, -105.f, -520.f)}));
+  run_frame(frame(-8900.f, 40.f, {particle(2, -50.f, -105.f, -520.f)}));
+  expect_corners(particle(2, -50.f, -105.f, -520.f).corners, 5, 0, 2);
+}
+
+TEST_F(FrameInterpolationTest, ParticlesOnTheScreenAreFollowedToo) {
+  // Puffs of mist on a 2D layer, in one draw as long as they have the same color. Another one appears before them, and
+  // the camera moves behind.
+  const auto view = translation(0.f, 0.f, 0.f);
+  const auto course = [](float z) { return Draw{.geometry = 2, .slots = {translation(3000.f, 0.f, z)}}; };
+  const auto mist = [&](float color, std::vector<Quad> puffs) {
+    return Draw{.geometry = 9, .slots = {view}, .color = color, .flat = true, .quads = std::move(puffs)};
+  };
+  run_frame({course(-900.f), mist(0.8f, {particle(1, -200.f, 0.f, 0.f, 100.f), particle(2, 100.f, 50.f, 0.f, 80.f)})});
+  run_frame({course(-840.f), mist(0.f, {particle(3, 300.f, 90.f, 0.f, 60.f)}),
+             mist(0.6f, {particle(1, -180.f, 0.f, 0.f, 100.f), particle(2, 110.f, 50.f, 0.f, 90.f)})});
+  // The new one is where it is and as faint as it is.
+  expect_corners(particle(3, 300.f, 90.f, 0.f, 60.f).corners, 1, 0, 2);
+  EXPECT_NEAR(staged_color(block(1, 0, 2)), 0.f, 1e-6f);
+  expect_corners(particle(1, -190.f, 0.f, 0.f, 100.f).corners, 2, 0, 2, 0);
+  expect_corners(particle(2, 105.f, 50.f, 0.f, 85.f).corners, 2, 0, 2, 1);
+  EXPECT_NEAR(staged_color(block(2, 0, 2)), 0.7f, 1e-5f);
+  // What starts again somewhere else is not swept there.
+  run_frame({course(-780.f), mist(0.6f, {particle(1, 250.f, 0.f, 0.f, 100.f)})});
+  expect_corners(particle(1, 250.f, 0.f, 0.f, 100.f).corners, 1, 0, 2);
+}
+
+TEST_F(FrameInterpolationTest, ParticlesOnTheScreenStayWhenTheCameraIsPutElsewhere) {
+  const auto frame = [](float z, float x) {
+    return std::vector<Draw>{
+        {.geometry = 2, .slots = {translation(3000.f, 0.f, z)}},
+        {.geometry = 3, .slots = {translation(0.f, 0.f, z)}},
+        {.geometry = 9, .slots = {translation(0.f, 0.f, 0.f)}, .flat = true, .quads = {particle(1, x, 0.f, 0.f)}}};
+  };
+  run_frame(frame(-9000.f, 0.f));
+  run_frame(frame(-8920.f, 20.f));
+  run_frame(frame(-6420.f, 40.f));
+  expect_corners(particle(1, 30.f, 0.f, 0.f).corners, 2, 0, 2);
 }
 
 TEST_F(FrameInterpolationTest, ParticlesDoNotCrossACut) {

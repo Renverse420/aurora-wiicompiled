@@ -891,8 +891,8 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     return;
   }
 
-  const bool owned = owner != 0 && prim == GX_QUADS && vtxCount == 4 && g_gxState.projType == GX_PERSPECTIVE &&
-                     frame_interpolation_blends() && has_own_corners(fmt);
+  const bool owned =
+      owner != 0 && prim == GX_QUADS && vtxCount == 4 && frame_interpolation_blends() && has_own_corners(fmt);
   // First of all: it changes the target and the pass, and so what this draw can be merged with.
   select_layer();
   const bool cleanState = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&

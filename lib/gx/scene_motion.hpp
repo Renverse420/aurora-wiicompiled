@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace aurora::gx {
@@ -37,6 +38,37 @@ private:
     uint64_t vertices = 0;
   };
   std::vector<Candidate> m_candidates;
+};
+
+// Finds out how something moved that is new in a frame, and so has no past: a flame moves with the kart that it comes
+// out of. The parts of a kart don't all tell the same. A wheel knows where the kart went, but it turns by itself, and a
+// flame that followed it would be sent around its axle. So the parts around it decide: the movement that explains how
+// most of them got where they are.
+class PartsAround {
+public:
+  using Place = std::array<float, 3>;
+
+  // A part that was found in both frames. Draws that only have another material than the one before count once.
+  void add(uint64_t viewport, const Mat3x4<float>& previous, const Mat3x4<float>& current);
+  // From the current view space into the previous one, for something at `place`. `camera` is how the camera moved, if
+  // that is known. Empty if nothing is near.
+  [[nodiscard]] std::optional<Affine> motion_at(uint64_t viewport, const Place& place, const Affine* camera);
+  void clear() noexcept { m_parts.clear(); }
+
+private:
+  struct Part {
+    uint64_t viewport = 0;
+    Mat3x4<float> previous{};
+    Mat3x4<float> current{};
+    // How much larger than usual it is drawn: a kart may have grown.
+    float scale = 1.f;
+    // What the parts around it decided, once it was asked for.
+    std::optional<Affine> decided;
+  };
+  [[nodiscard]] Affine decide(const Part& part, const Affine& camera);
+
+  std::vector<Part> m_parts;
+  std::vector<std::pair<float, const Part*>> m_near;
 };
 
 // Whether the camera turned so far within one frame that hardly anything in the picture was in the previous one, as

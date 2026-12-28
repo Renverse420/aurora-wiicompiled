@@ -830,6 +830,7 @@ void end_frame(EndFrameCallback callback) {
   for (const auto& picture : frame.pictures) {
     weights.push_back(picture.weight);
   }
+  gx::set_step_retraces(presentation::step_retraces());
   // Blended blocks are written into the mapped staging buffer, so this precedes the unmap.
   const bool moves =
       gx::finalize_frame_interpolation(weights, frame.uniforms, g_resources.limits.minUniformBufferOffsetAlignment,
