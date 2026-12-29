@@ -19,6 +19,8 @@ const Setup& active() noexcept {
   return off;
 }
 
+Model model_in_use() noexcept { return Model::Automatic; }
+
 uint32_t max_generated_frames() noexcept { return 0; }
 
 const wgpu::TextureView& view(Texture) noexcept {

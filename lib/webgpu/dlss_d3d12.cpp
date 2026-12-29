@@ -189,6 +189,7 @@ struct Context {
 std::mutex s_mutex;
 std::unique_ptr<Context> s_context;
 Setup s_active;
+Model s_modelInUse = Model::Automatic;
 uint32_t s_maxGeneratedFrames = 0;
 bool s_closed = false;
 
@@ -476,6 +477,55 @@ void log_library(const wchar_t* library) {
   }
 }
 
+const char* preset_parameter(Mode mode) noexcept {
+  switch (mode) {
+  case Mode::Quality:
+    return "DLSS.Hint.Render.Preset.Quality";
+  case Mode::Balanced:
+    return "DLSS.Hint.Render.Preset.Balanced";
+  case Mode::Performance:
+    return "DLSS.Hint.Render.Preset.Performance";
+  case Mode::UltraPerformance:
+    return "DLSS.Hint.Render.Preset.UltraPerformance";
+  case Mode::Off:
+  case Mode::DLAA:
+    break;
+  }
+  return "DLSS.Hint.Render.Preset.DLAA";
+}
+
+// Automatic: the library chooses.
+Model model_to_ask_for(const Setup& setup) noexcept {
+  if (setup.model != Model::Automatic) {
+    return setup.model;
+  }
+  // DLSS uses its newer network M only where few pixels are rendered. In the other modes too it comes clearly closer to
+  // a supersampled picture (1.5 dB at Quality), at little more cost from the RTX 40 on, which is where Frame Generation
+  // starts as well. Older cards take about twice as long with it and keep the defaults.
+  const bool manyPixels = setup.mode != Mode::Performance && setup.mode != Mode::UltraPerformance;
+  return manyPixels && s_context->library.frame_generation().available ? Model::M : Model::Automatic;
+}
+
+const char* model_name(Model model) noexcept {
+  switch (model) {
+  case Model::E:
+    return "model E";
+  case Model::F:
+    return "model F";
+  case Model::J:
+    return "model J";
+  case Model::K:
+    return "model K";
+  case Model::L:
+    return "model L";
+  case Model::M:
+    return "model M";
+  case Model::Automatic:
+    break;
+  }
+  return "NVIDIA's choice of model";
+}
+
 bool create_super_resolution(const Setup& setup, std::string& detail) {
   auto& parameters = s_context->superResolutionParameters;
   parameters = s_context->library.new_parameters();
@@ -493,22 +543,21 @@ bool create_super_resolution(const Setup& setup, std::string& detail) {
   parameters.set("PerfQualityValue", static_cast<int>(quality(setup.mode)));
   parameters.set("DLSS.Feature.Create.Flags", MotionAtRenderSize | DepthInverted);
   parameters.set("DLSS.Enable.Output.Subrects", 0);
-  // DLSS uses its newer network ("preset M") only where few pixels are rendered. In these modes too it comes clearly
-  // closer to a supersampled picture (1.5 dB at Quality), at little more cost from the RTX 40 on, which is where Frame
-  // Generation starts as well. Older cards take two to three times as long with it and keep the defaults.
-  if (s_context->library.frame_generation().available) {
-    constexpr uint32_t PresetM = 13;
-    for (const char* mode :
-         {"DLSS.Hint.Render.Preset.DLAA", "DLSS.Hint.Render.Preset.Quality", "DLSS.Hint.Render.Preset.Balanced"}) {
-      parameters.set(mode, PresetM);
-    }
+  const Model model = model_to_ask_for(setup);
+  if (model != Model::Automatic) {
+    parameters.set(preset_parameter(setup.mode), static_cast<uint32_t>(model));
   }
   if (!create_texture(Texture::SceneColor, setup.render) || !create_texture(Texture::Upscaled, setup.output)) {
     detail = "no memory for the pictures";
     return false;
   }
-  return create_feature(ngx::Feature::SuperResolution, parameters, s_context->superResolution, detail,
-                        "DLSS Super Resolution");
+  if (!create_feature(ngx::Feature::SuperResolution, parameters, s_context->superResolution, detail,
+                      "DLSS Super Resolution")) {
+    detail += fmt::format(", {}", model_name(model));
+    return false;
+  }
+  s_modelInUse = model;
+  return true;
 }
 
 bool add_generator(const Rect& picture, const Rect& guides, std::string& detail) {
@@ -683,6 +732,7 @@ Outcome configure(const Setup& setup) {
   if (usable(wantsSuperResolution, outcome.superResolution)) {
     if (create_super_resolution(setup, outcome.detail)) {
       ready.mode = setup.mode;
+      ready.model = setup.model;
       ready.render = setup.render;
       ready.output = setup.output;
     } else {
@@ -705,8 +755,8 @@ Outcome configure(const Setup& setup) {
   }
   s_active = ready;
   if (ready.mode != Mode::Off) {
-    Log.info("DLSS Super Resolution: {}x{} -> {}x{}", ready.render.width, ready.render.height, ready.output.width,
-             ready.output.height);
+    Log.info("DLSS Super Resolution: {}x{} -> {}x{}, {}", ready.render.width, ready.render.height, ready.output.width,
+             ready.output.height, model_name(s_modelInUse));
     log_library(SuperResolutionLibrary);
   }
   if (ready.generatedFrames != 0) {
@@ -718,6 +768,8 @@ Outcome configure(const Setup& setup) {
 }
 
 const Setup& active() noexcept { return s_active; }
+
+Model model_in_use() noexcept { return s_modelInUse; }
 
 uint32_t max_generated_frames() noexcept { return s_maxGeneratedFrames; }
 

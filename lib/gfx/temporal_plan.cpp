@@ -61,6 +61,7 @@ Plan make_plan(const PlanInput& input) noexcept {
     plan.output = layer_for_visible(input.picture, input.efb, input.visibleEfb);
     plan.scene = layer_for_visible(render, input.efb, input.visibleEfb);
     plan.setup.mode = input.mode;
+    plan.setup.model = input.model;
     plan.setup.render = {render.x, render.y};
     plan.setup.output = {input.picture.x, input.picture.y};
     plan.setup.guides = plan.setup.render;

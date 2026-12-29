@@ -41,6 +41,7 @@ constexpr Module Log{"aurora::gfx::temporal"};
 
 // Settings, written by any thread.
 std::atomic<AuroraDlssMode> s_requestedMode{AURORA_DLSS_OFF};
+std::atomic<AuroraDlssModel> s_requestedModel{AURORA_DLSS_MODEL_AUTOMATIC};
 std::atomic_uint32_t s_requestedGeneratedFrames{0};
 // An evaluation failed; the feature stays off until something changes. Set by the render worker.
 std::atomic_bool s_upscaleFailed{false};
@@ -504,6 +505,10 @@ PlanInput requested_input() {
       .visibleEfb = visibleEfb,
       .framebuffer = framebuffer,
   };
+  if (input.mode != dlss::Mode::Off) {
+    // Without Super Resolution another model changes nothing.
+    input.model = static_cast<dlss::Model>(s_requestedModel.load(std::memory_order_acquire));
+  }
   float aspect = 0.f;
   const auto viewport = window::get_present_aspect_ratio(aspect)
                             ? webgpu::calculate_present_viewport_for_aspect(surface.width, surface.height, aspect)
@@ -701,6 +706,7 @@ void apply_settings() {
       .renderHeight = s.scene.visible.y,
       .outputWidth = s.output.visible.x,
       .outputHeight = s.output.visible.y,
+      .model = static_cast<AuroraDlssModel>(s.upscaling ? dlss::model_in_use() : dlss::Model::Automatic),
       .generatedFrames = s.generatedFrames,
       .maxGeneratedFrames = dlss::max_generated_frames(),
   };
@@ -972,6 +978,15 @@ void aurora_set_dlss_mode(AuroraDlssMode mode) {
 }
 
 AuroraDlssMode aurora_get_dlss_mode() { return aurora::gfx::temporal::s_requestedMode.load(std::memory_order_acquire); }
+
+void aurora_set_dlss_model(AuroraDlssModel model) {
+  aurora::gfx::temporal::s_requestedModel.store(model, std::memory_order_release);
+  // They take more or less time for each picture.
+  aurora::gfx::presentation::reset_picture_budget();
+}
+AuroraDlssModel aurora_get_dlss_model() {
+  return aurora::gfx::temporal::s_requestedModel.load(std::memory_order_acquire);
+}
 
 void aurora_set_dlss_generated_frames(uint32_t count) {
   aurora::gfx::temporal::s_requestedGeneratedFrames.store(count, std::memory_order_release);

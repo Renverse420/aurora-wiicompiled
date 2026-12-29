@@ -167,6 +167,21 @@ typedef enum {
   AURORA_DLSS_ULTRA_PERFORMANCE,
 } AuroraDlssMode;
 
+// The network Super Resolution works with, by NVIDIA's letters and numbers for them ("presets").
+typedef enum {
+  // The one that suits the mode and the card.
+  AURORA_DLSS_MODEL_AUTOMATIC = 0,
+  // From before the transformers. NVIDIA has deprecated these two.
+  AURORA_DLSS_MODEL_E = 5,
+  AURORA_DLSS_MODEL_F = 6,
+  // The transformers of DLSS 4.
+  AURORA_DLSS_MODEL_J = 10,
+  AURORA_DLSS_MODEL_K = 11,
+  // The transformers of DLSS 4.5, which take longer. NVIDIA's own choice for ULTRA_PERFORMANCE (L) and PERFORMANCE (M).
+  AURORA_DLSS_MODEL_L = 12,
+  AURORA_DLSS_MODEL_M = 13,
+} AuroraDlssModel;
+
 typedef enum {
   AURORA_DLSS_STATUS_OFF,
   AURORA_DLSS_STATUS_ACTIVE,
@@ -191,6 +206,9 @@ typedef struct {
   uint32_t renderHeight;
   uint32_t outputWidth;
   uint32_t outputHeight;
+  // The model in use while superResolution is ACTIVE or WAITING. AUTOMATIC: NVIDIA's library chose, and does not say
+  // which.
+  AuroraDlssModel model;
   // Pictures generated between two rendered ones, and as many as the card can make (0 until DLSS has been started).
   uint32_t generatedFrames;
   uint32_t maxGeneratedFrames;
@@ -203,6 +221,8 @@ bool aurora_dlss_installed();
 // Take effect with the next frame. With Super Resolution the picture is always as large as in the window.
 void aurora_set_dlss_mode(AuroraDlssMode mode);
 AuroraDlssMode aurora_get_dlss_mode();
+void aurora_set_dlss_model(AuroraDlssModel model);
+AuroraDlssModel aurora_get_dlss_model();
 // Pictures DLSS generates between two rendered ones: 0 (off) to 5. Takes the place of transform interpolation.
 void aurora_set_dlss_generated_frames(uint32_t count);
 uint32_t aurora_get_dlss_generated_frames();

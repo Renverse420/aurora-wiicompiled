@@ -10,6 +10,7 @@
 namespace aurora::gfx::temporal {
 namespace {
 using webgpu::dlss::Mode;
+using webgpu::dlss::Model;
 using webgpu::dlss::Size;
 
 PlanInput input_for(Mode mode, uint32_t generatedFrames, Vec2<uint32_t> picture, Vec2<uint32_t> framebuffer = {1, 1}) {
@@ -80,6 +81,22 @@ TEST(TemporalPlan, FrameGenerationAloneKeepsTheFramebuffer) {
   EXPECT_EQ(plan.setup.picture, (Size{5120, 2160}));
   // Not finer than the picture, whatever the framebuffer.
   EXPECT_EQ(plan.setup.guides, (Size{5120, 2160}));
+}
+
+TEST(TemporalPlan, AnotherModelIsAnotherSetup) {
+  auto input = input_for(Mode::Quality, 1, {1920, 1080});
+  input.model = Model::K;
+  const auto plan = make_plan(input);
+  EXPECT_EQ(plan.setup.model, Model::K);
+  // DLSS starts anew for another setup, which a new model needs. Everything else stays as it was.
+  input.model = Model::L;
+  auto other = make_plan(input).setup;
+  EXPECT_NE(other, plan.setup);
+  other.model = Model::K;
+  EXPECT_EQ(other, plan.setup);
+  // Frame Generation alone has no use for it.
+  input.mode = Mode::Off;
+  EXPECT_EQ(make_plan(input).setup.model, Model::Automatic);
 }
 
 TEST(TemporalPlan, JitterStaysInsideThePixelAndDoesNotRepeat) {

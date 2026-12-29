@@ -39,10 +39,23 @@ enum class Mode : uint8_t {
   UltraPerformance,
 };
 
+// NVIDIA's networks for Super Resolution, by the numbers of their "presets".
+enum class Model : uint8_t {
+  // The one that suits the mode and the card.
+  Automatic = 0,
+  E = 5,
+  F = 6,
+  J = 10,
+  K = 11,
+  L = 12,
+  M = 13,
+};
+
 // What is to run. All sizes are those of the visible picture.
 struct Setup {
   // Super Resolution draws the scene at `render` and rebuilds it at `output`.
   Mode mode = Mode::Off;
+  Model model = Model::Automatic;
   Size render;
   Size output;
   // Frame Generation makes this many pictures between two rendered ones, at the size they are presented in.
@@ -100,6 +113,8 @@ Outcome check(bool superResolution, bool frameGeneration);
 // so `active` may ask for less than `setup`. No other call may be running, and none of the textures in use by Dawn.
 Outcome configure(const Setup& setup);
 const Setup& active() noexcept;
+// The network Super Resolution was last started with. Automatic: NVIDIA's library chose.
+Model model_in_use() noexcept;
 // Pictures the card can generate between two rendered ones; 0 until NGX has been started.
 uint32_t max_generated_frames() noexcept;
 

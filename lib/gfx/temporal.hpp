@@ -39,6 +39,7 @@ struct Layer {
 
 struct PlanInput {
   webgpu::dlss::Mode mode = webgpu::dlss::Mode::Off;
+  webgpu::dlss::Model model = webgpu::dlss::Model::Automatic;
   uint32_t generatedFrames = 0;
   // Size of the EFB and of the part the display copy shows, in the guest's pixels.
   Vec2<uint32_t> efb;
