@@ -1,3 +1,10 @@
+> **This is a fork for the [Luminous & Classic Launcher](https://github.com/Renverse420/Luminous-Classic-Launcher).**
+> The branch `luminous-classic` is patchzyy's [aurora for WiiCompiled](https://github.com/patchzyy/aurora-wiicompiled), as in
+> WiiCompiled 0.9.14, with more on top, one commit for each: pictures at any frame rate between two frames of the game, in
+> which everything that moves is blended, and NVIDIA DLSS on Direct3D 12 (without anything of NVIDIA's in here).
+> [This fork of WiiCompiled](https://github.com/Renverse420/Wiicompiled) uses it. `main` is patchzyy's own. For other
+> projects, use [aurora](https://github.com/encounter/aurora) itself. The license is aurora's, the [MIT License](LICENSE).
+
 <div align="center">
   <img src="assets/aurora.png" alt="Logo" width="640">
 </div>
