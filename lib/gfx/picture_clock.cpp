@@ -165,17 +165,24 @@ void PictureClock::wait_for(uint64_t readyNanos, uint64_t& next, const DisplayGr
 }
 
 std::span<const PlannedPicture> PictureClock::advance(uint64_t completeNanos, uint64_t readyNanos, uint64_t usualNanos,
-                                                      const DisplayGrid& grid, uint64_t waitedNanos) {
+                                                      const DisplayGrid& display, uint64_t waitedNanos) {
   m_pictures.clear();
-  if (usualNanos == 0 || grid.periodNanos == 0) {
+  if (usualNanos == 0 || display.periodNanos == 0) {
     reset();
     return {};
   }
-  const uint64_t spacing = std::max(grid.spacingNanos, grid.periodNanos);
   if (m_running && (readyNanos > m_show + LongestPause || m_show > readyNanos + LongestPause)) {
     reset();
   }
   const double step = m_pace.note(completeNanos - waitedNanos, usualNanos);
+  // So far apart that no more than MostPictures come together in a step.
+  DisplayGrid grid = display;
+  grid.spacingNanos = std::max(
+      {display.spacingNanos, display.periodNanos, static_cast<uint64_t>(step / static_cast<double>(MostPictures - 1))});
+  if (grid.free) {
+    grid.periodNanos = grid.spacingNanos;
+  }
+  const uint64_t spacing = grid.spacingNanos;
 
   m_pull = 0;
   if (grid.free && m_slack.settled()) {

@@ -85,7 +85,7 @@ private:
 
 class PictureClock {
 public:
-  // More would only come together if the game nearly stands still.
+  // In a step. More are only wanted while the game nearly stands still, or by somebody who asks for 1000 in a second.
   static constexpr size_t MostPictures = 24;
 
   // The game has completed a step at `completeNanos`. Pictures of it can be shown from `readyNanos` on. `usualNanos` is
@@ -94,7 +94,7 @@ public:
   // for this playback so far, all in all: that is no part of its own pace. Taken for it, a short slowdown would never
   // end, as the game would keep the pace of the playback, and the playback that of the game.
   std::span<const PlannedPicture> advance(uint64_t completeNanos, uint64_t readyNanos, uint64_t usualNanos,
-                                          const DisplayGrid& grid, uint64_t waitedNanos = 0);
+                                          const DisplayGrid& display, uint64_t waitedNanos = 0);
   void reset() noexcept;
   // From now on every picture is shown this much later. For a grid whose phase isn't known.
   void move(uint64_t byNanos) noexcept;

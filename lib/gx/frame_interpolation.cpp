@@ -199,6 +199,8 @@ struct FrameTransformEntry {
   uint32_t sourceDraw = 0;
   bool flat = false;
   bool owned = false;
+  // The guest keeps a picture of it.
+  bool kept = false;
   // The draw's vertices with those merged into it, and whether it takes part in the vote on the camera's movement.
   uint32_t vertices = 0;
   bool solid = false;
@@ -280,6 +282,8 @@ std::vector<ViewArea> s_viewAreas;
 
 std::vector<FrameTransformEntry> s_previousFrameTransforms;
 std::vector<FrameTransformEntry> s_currentFrameTransforms;
+// The first draw since the guest last copied what it had drawn.
+size_t s_firstSinceCopy = 0;
 std::unordered_map<HashType, std::vector<size_t>> s_previousTransformIndices;
 std::unordered_map<HashType, std::vector<size_t>> s_currentTransformIndices;
 std::unordered_map<HashType, std::vector<size_t>> s_previousStableTransformIndices;
@@ -1078,7 +1082,7 @@ void begin_frame_interpolation(bool blending) noexcept {
   clear_index_map_keep_nodes(s_previousStableTransformIndices, s_previousFrameTransforms.size());
   for (size_t i = 0; i < s_previousFrameTransforms.size(); ++i) {
     const auto& identity = s_previousFrameTransforms[i].identity;
-    if (s_previousFrameTransforms[i].owned) {
+    if (s_previousFrameTransforms[i].owned || s_previousFrameTransforms[i].kept) {
       continue;
     }
     s_previousTransformIndices[identity.combined].push_back(i);
@@ -1089,6 +1093,7 @@ void begin_frame_interpolation(bool blending) noexcept {
   clear_index_map_keep_nodes(s_currentTransformIndices, s_previousFrameTransforms.size());
   clear_index_map_keep_nodes(s_currentStableTransformIndices, s_previousFrameTransforms.size());
   s_blocks.clear();
+  s_firstSinceCopy = 0;
   s_viewAreas.clear();
   // A matrix that stays loaded gives its draws the same numbers in every frame.
   for (auto& source : g_gxState.pnMtxSources) {
@@ -1256,7 +1261,7 @@ void list_placed_draws(const std::vector<FrameTransformEntry>& entries, const st
   placed.clear();
   for (size_t i = 0; i < entries.size(); ++i) {
     const auto& entry = entries[i];
-    if (entry.source != 0 && entry.flat == flat && matched[i] == 0 &&
+    if (entry.source != 0 && entry.flat == flat && !entry.kept && matched[i] == 0 &&
         (sources == Sources::Any || has_name(entry.source) == (sources == Sources::Names))) {
       placed.push_back({.group = groupOf(entry), .source = entry.source, .draw = i});
     }
@@ -1629,15 +1634,18 @@ void pair_quads(std::vector<size_t>& partners) {
       s_previousBlocks.draws.size() != s_previousFrameTransforms.size()) {
     return;
   }
-  const auto list = [](const std::vector<RecordedQuad>& quads, std::vector<Key>& keys) {
+  const auto list = [](const std::vector<RecordedQuad>& quads, const std::vector<FrameTransformEntry>& entries,
+                       std::vector<Key>& keys) {
     keys.clear();
     for (uint32_t i = 0; i < quads.size(); ++i) {
-      keys.push_back({.key = quads[i].key, .quad = i});
+      if (!entries[quads[i].draw].kept) {
+        keys.push_back({.key = quads[i].key, .quad = i});
+      }
     }
     std::ranges::sort(keys);
   };
-  list(s_blocks.quads, current);
-  list(s_previousBlocks.quads, previous);
+  list(s_blocks.quads, s_currentFrameTransforms, current);
+  list(s_previousBlocks.quads, s_previousFrameTransforms, previous);
   // An object that is drawn several times is so in the same order.
   for (size_t c = 0, p = 0; c < current.size() && p < previous.size();) {
     if (current[c].key == previous[p].key) {
@@ -2262,7 +2270,11 @@ bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
   static std::unordered_map<uint64_t, std::vector<uint32_t>> gridCells;
   currentToPrevious.assign(s_currentFrameTransforms.size(), SIZE_MAX);
   previousMatched.assign(s_previousFrameTransforms.size(), 0);
-  currentMatched.assign(s_currentFrameTransforms.size(), 0);
+  // A draw that the guest keeps a picture of has no past.
+  currentMatched.clear();
+  for (const auto& entry : s_currentFrameTransforms) {
+    currentMatched.push_back(entry.kept ? 1 : 0);
+  }
 
   // Quantizes a translation onto the matching grid. Cell size equals the gate distance,
   // so every acceptable pair lies within one cell along every axis.
@@ -2835,6 +2847,9 @@ bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
       const auto& entry = s_currentFrameTransforms[draw];
       const auto& current = entry.transform;
       auto& prepared = preparedTransforms[draw];
+      if (entry.kept) {
+        continue;
+      }
       if (entry.flat && !entry.owned) {
         const size_t partner = currentToPrevious[draw];
         if (partner < s_previousFrameTransforms.size() && continues(s_previousFrameTransforms[partner], entry)) {
@@ -3120,7 +3135,7 @@ bool finalize_frame_interpolation(std::span<const float> weights, ByteBuffer& un
       const bool flat = s_currentFrameTransforms[quad.draw].flat;
       const auto* camera = flat ? nullptr : camera_of(transform);
       auto& origin = origins.emplace_back(quad.corners);
-      if (camera != nullptr && camera->cut) {
+      if (s_currentFrameTransforms[quad.draw].kept || (camera != nullptr && camera->cut)) {
         continue;
       }
       if (s_previousQuads[i] != NoQuad) {
@@ -3402,5 +3417,12 @@ void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices
   s_blocks.quads.push_back(quad);
   s_blocks.vertices.append(vertices.data(), vertices.size());
   ++block.quads;
+}
+
+void note_interpolation_copy(bool kept) noexcept {
+  for (size_t i = s_firstSinceCopy; kept && i < s_currentFrameTransforms.size(); ++i) {
+    s_currentFrameTransforms[i].kept = true;
+  }
+  s_firstSinceCopy = s_currentFrameTransforms.size();
 }
 } // namespace aurora::gx

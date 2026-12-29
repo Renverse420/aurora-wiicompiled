@@ -4,6 +4,7 @@
 #include "frame.hpp"
 #include "frame_packet.hpp"
 #include "pipeline_cache.hpp"
+#include "presentation.hpp"
 #include "tex_copy_conv.hpp"
 #include "texture.hpp"
 #include "../dolphin/vi/vi_internal.hpp"
@@ -966,6 +967,8 @@ void end_generated_picture() { dlss::end_access(ComposeTextures); }
 
 void aurora_set_dlss_mode(AuroraDlssMode mode) {
   aurora::gfx::temporal::s_requestedMode.store(mode, std::memory_order_release);
+  // Another amount of work for each picture.
+  aurora::gfx::presentation::reset_picture_budget();
 }
 
 AuroraDlssMode aurora_get_dlss_mode() { return aurora::gfx::temporal::s_requestedMode.load(std::memory_order_acquire); }

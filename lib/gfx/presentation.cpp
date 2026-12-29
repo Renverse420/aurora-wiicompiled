@@ -493,6 +493,17 @@ std::atomic_uint32_t g_longestStride = 0;
 // A new setting is asked for on another thread than the one that reports.
 std::atomic_bool g_resetPictureBudget = false;
 
+// How large a picture is, and on what display. Frame producer only.
+struct PictureLoad {
+  uint64_t refreshNanos = 0;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t samples = 0;
+
+  bool operator==(const PictureLoad&) const = default;
+};
+PictureLoad g_pictureLoad;
+
 // For somebody who wonders where the pictures went.
 void log_picture_budget(uint32_t before) noexcept {
   const uint32_t stride = g_pictureBudget.stride();
@@ -752,13 +763,23 @@ bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures
     g_stepPace.reset();
     g_stepNanos.store(0, std::memory_order_relaxed);
   }
-  if (!rhythm || !blends_pictures()) {
+  const PictureLoad load{.refreshNanos = window::refresh_period_nanos(),
+                         .width = webgpu::g_frameBuffer.size.width,
+                         .height = webgpu::g_frameBuffer.size.height,
+                         .samples = webgpu::g_graphicsConfig.msaaSamples};
+  if (load != g_pictureLoad) {
+    // What was too much before may not be now.
+    g_pictureLoad = load;
+    reset_picture_budget();
+  }
+  const uint64_t spacing = rhythm ? wanted_spacing(schedule.intervalNanos) : 0;
+  if (spacing == 0 || !blends_pictures()) {
     g_pictureClock.reset();
     g_pictureDelay.store(0.0, std::memory_order_relaxed);
     return false;
   }
   const float ahead = g_picturesAhead.load(std::memory_order_relaxed);
-  const auto times = picture_times(wanted_spacing(schedule.intervalNanos));
+  const auto times = picture_times(spacing);
   // With all of a window's images on their way, one can keep a picture waiting for longer than a time of the display,
   // but not for two.
   const uint64_t longestWait = 2 * std::max(times.grid.spacingNanos, times.grid.periodNanos);

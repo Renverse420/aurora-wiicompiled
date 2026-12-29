@@ -206,6 +206,26 @@ TEST(PictureClock, FewerPicturesThanTheDisplayShows) {
   EXPECT_NEAR(static_cast<double>(count) / (run.pictures.back().at - first) * 1000.0, 120.0, 0.5);
 }
 
+TEST(PictureClock, NoMorePicturesThanFitIntoAStep) {
+  // 1000 a second would be 33 in a step at 30 FPS, and 540 would be 27 at 20 FPS.
+  const auto every = [](uint64_t retraces) {
+    return [retraces](size_t, uint64_t before) { return before + retraces * Step; };
+  };
+  const auto wanted = play(display(1000.0, false), 400, every(2));
+  EXPECT_LE(wanted.mostPerStep, PictureClock::MostPictures);
+  expect_even(wanted, 2.0 * Step / 1e6 / (PictureClock::MostPictures - 1), 2.0 * Step / 1e6, 2000.0);
+  const auto shown = play(display(540.0), 400, every(3));
+  EXPECT_LE(shown.mostPerStep, PictureClock::MostPictures);
+  for (size_t i = 1; i < shown.pictures.size(); ++i) {
+    const auto& before = shown.pictures[i - 1];
+    const auto& now = shown.pictures[i];
+    ASSERT_GE(now.position, before.position);
+    if (before.at > 2000.0) {
+      ASSERT_NEAR(now.position - before.position, (now.at - before.at) / (3.0 * Step / 1e6), 0.002) << now.at;
+    }
+  }
+}
+
 TEST(PictureClock, TheDisplaysOwnClockMayDrift) {
   // 0.02% off what was measured, and corrected with every report of a vblank.
   PictureClock clock;

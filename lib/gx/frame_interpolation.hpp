@@ -144,6 +144,11 @@ uint32_t record_interpolation_draw(const InterpolatedDraw& draw,
 // are at `stagedOffset` in the frame's staging. `owner` is the object that they were calculated for.
 void record_interpolation_quad(uint64_t owner, std::span<const uint8_t> vertices, uint32_t stagedOffset) noexcept;
 
+// The guest has copied what was drawn since its last copy. Does it keep that picture, as an icon that it makes once,
+// these draws look in all of the frame's pictures as they do in the frame, and none of the next frame goes on from
+// them.
+void note_interpolation_copy(bool kept) noexcept;
+
 // For DLSS: reserves the rows that lead the vertices of the draw recorded last into the previous picture, which are
 // written when the frame is complete. Returns their place in the storage buffer in words.
 std::optional<uint32_t> stage_motion_rows() noexcept;

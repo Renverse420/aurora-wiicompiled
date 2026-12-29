@@ -86,6 +86,8 @@ struct Draw {
   bool loads = true;
   bool flat = false;
   std::vector<Quad> quads;
+  // After it the game copies what it has drawn, and keeps that picture or makes it anew in every frame.
+  std::optional<bool> copied;
 };
 // After its place a vertex has the number of its texture coordinate.
 constexpr size_t kVertexStride = 16;
@@ -169,6 +171,9 @@ protected:
         }
         record_interpolation_quad(quad.owner, vertices, static_cast<uint32_t>(m_vertices.size()));
         m_vertices.append(vertices.data(), vertices.size());
+      }
+      if (draw.copied) {
+        note_interpolation_copy(*draw.copied);
       }
     }
     m_moves = finalize_frame_interpolation(weights, m_uniforms, 256, m_copies, m_vertices, m_vertexCopies, m_textures);
@@ -302,6 +307,38 @@ TEST_F(FrameInterpolationTest, PicturesMayBeAhead) {
   EXPECT_NEAR(staged_position(block(1, 1, 2)).m0.w(), 15.f, 1e-3f);
   expect_corners(particle(1, 30.f, 0.f, -500.f, 0.f).corners, 2, 1, 2);
   EXPECT_NEAR(staged_color(block(2, 1, 2)), 0.f, 1e-6f);
+}
+
+TEST_F(FrameInterpolationTest, PicturesThatTheGameKeepsShowTheFrame) {
+  // An icon with a particle on it, and after its copy the scene.
+  const auto icon = [](float x, float color, bool kept) {
+    return Draw{.slots = {translation(x, 0.f, -500.f)}, .color = color, .copied = kept};
+  };
+  const auto puff = [](float x) {
+    return Draw{.slots = {translation(0.f, 0.f, 0.f)}, .quads = {particle(1, x, 0.f, -500.f)}};
+  };
+  const auto scene = [](float x) { return Draw{.geometry = 2, .slots = {translation(x, 0.f, -500.f)}}; };
+  run_frame({puff(0.f), icon(0.f, 0.2f, true), scene(0.f)});
+  run_frame({puff(20.f), icon(10.f, 0.8f, true), scene(-10.f)}, {0.3f, 0.7f});
+  for (const size_t draw : {size_t{0}, size_t{1}}) {
+    EXPECT_EQ(m_copies[draw], NoBlendedCopy);
+    EXPECT_EQ(m_vertexCopies[draw], NoBlendedCopy);
+  }
+  expect_corners(particle(1, 20.f, 0.f, -500.f).corners, 0, 1, 2);
+  EXPECT_EQ(staged_position(block(1, 1, 2)).m0.w(), 10.f);
+  EXPECT_EQ(staged_color(block(1, 1, 2)), 0.8f);
+  EXPECT_NEAR(staged_position(block(2, 0, 2)).m0.w(), -3.f, 1e-3f);
+  EXPECT_NEAR(staged_position(block(2, 1, 2)).m0.w(), -7.f, 1e-3f);
+  // Nothing goes on from a kept picture: something like it is new, and comes along with the scene.
+  run_frame({puff(60.f), icon(50.f, 0.8f, false), scene(-20.f)}, {0.3f, 0.7f});
+  expect_corners(particle(1, 67.f, 0.f, -500.f).corners, 0, 0, 2);
+  EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), 57.f, 1e-3f);
+  run_frame({icon(60.f, 0.8f, false), scene(-30.f)}, {0.3f, 0.7f});
+  EXPECT_NEAR(staged_position(block(0, 0, 2)).m0.w(), 53.f, 1e-3f);
+  // And a kept picture takes nothing from something that looks like it.
+  run_frame({icon(61.f, 0.8f, true), icon(80.f, 0.8f, false), scene(-40.f)}, {0.3f, 0.7f});
+  EXPECT_EQ(m_copies[0], NoBlendedCopy);
+  EXPECT_NEAR(staged_position(block(1, 0, 2)).m0.w(), 66.f, 1e-3f);
 }
 
 TEST_F(FrameInterpolationTest, WhatDoesNotMoveNeedsNoCopy) {
