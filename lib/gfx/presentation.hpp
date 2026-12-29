@@ -89,29 +89,34 @@ void report_plain_frame() noexcept;
 void reset_picture_budget() noexcept;
 // Follows the graphics card. Before it is given a picture: whether it is still busy with the one before.
 bool is_graphics_card_busy() noexcept;
-// A picture's scene can be submitted before the rest, which needs an image of the window. note_scene_done() may be
-// called on any thread.
+// A picture's scene can be submitted before the rest, which needs an image of the window.
+// Returns the picture's number for note_scene_done, which may be called on any thread.
 uint32_t note_scene_submitted() noexcept;
 void note_scene_done(uint32_t number) noexcept;
 bool is_scene_done(uint32_t number) noexcept;
 struct PictureSubmission {
-  // When it was given the picture, or the first part of it.
+  // When the graphics card was given the picture, or its scene. When it was given the rest, 0 if that was all at once.
   uint64_t submitNanos = 0;
-  // Not done by then, the picture is late.
+  uint64_t restNanos = 0;
+  // As in BlendedPicture.
   uint64_t overdueNanos = 0;
+  uint64_t lostNanos = 0;
   // The first one of its frame.
   bool first = false;
-  // What is_graphics_card_busy() said.
-  bool cardBusy = false;
-  // This thread had nothing to wait for since the picture before.
+  // This thread had nothing to wait for since the picture before, and what is_graphics_card_busy() said.
   bool threadBusy = false;
-  // The scene was done before the window had an image for the picture. What it took says nothing about the work then.
+  bool cardBusy = false;
+  // It waited for the window's image, and the scene was done when that came.
   bool awaitedImage = false;
 };
 // All of a picture's commands have been submitted. Returns a number for note_picture_done, which may be called on any
 // thread.
 uint32_t note_picture_submitted(const PictureSubmission& submission) noexcept;
 void note_picture_done(uint32_t number) noexcept;
+// Follows the window, where the system says when an image was seen: this picture goes into image `number`
+// (webgpu::last_window_image), and should be seen at `showNanos`. When it was, or 0 for never: on any thread.
+void note_image(uint32_t number, uint64_t showNanos) noexcept;
+void note_image_seen(uint32_t number, uint64_t seenNanos) noexcept;
 bool is_picture_done(uint32_t number) noexcept;
 // Waits like wait_until, and looks after the graphics card meanwhile.
 void wait_for_picture(uint32_t number, uint64_t deadlineNanos) noexcept;
@@ -120,7 +125,8 @@ void wait_for_picture(uint32_t number, uint64_t deadlineNanos) noexcept;
 void look_after_pictures() noexcept;
 // A picture was handed over, and the display had it wait this long. Render worker.
 void report_picture_wait(uint64_t waitNanos, uint64_t latestNanos) noexcept;
-// Whether the last picture came too late because the display's queue is full. One left out makes room. Once.
+// Whether the display's queue is full, so that the last picture came too late or each has to wait. One left out makes
+// room. Once.
 bool take_display_full() noexcept;
 
 // steady_clock time in nanoseconds, the clock present schedules are expressed in.

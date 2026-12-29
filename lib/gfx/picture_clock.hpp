@@ -96,6 +96,8 @@ public:
   std::span<const PlannedPicture> advance(uint64_t completeNanos, uint64_t readyNanos, uint64_t usualNanos,
                                           const DisplayGrid& grid, uint64_t waitedNanos = 0);
   void reset() noexcept;
+  // From now on every picture is shown this much later. For a grid whose phase isn't known.
+  void move(uint64_t byNanos) noexcept;
 
   // From the completion of a step until its end is shown, on average.
   [[nodiscard]] double delay_nanos() const noexcept { return m_delay; }

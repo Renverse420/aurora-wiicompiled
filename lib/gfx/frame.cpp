@@ -16,6 +16,7 @@
 #include "tex_copy_conv.hpp"
 #include "tex_palette_conv.hpp"
 #include "texture_replacement.hpp"
+#include "../dawn/BackendBinding.hpp"
 #include "../gx/gx.hpp"
 #include "../gx/pipeline.hpp"
 #ifdef AURORA_ENABLE_RMLUI
@@ -476,6 +477,7 @@ void initialize() {
 
   render_worker::initialize();
   render_worker::set_between_work_callback(presentation::look_after_pictures);
+  webgpu::set_window_image_callback(presentation::note_image_seen);
   // This appears to take a while and blocks the render thread for periods of time
   // render_worker::set_event_pump([] {
   //   if (g_instance) {

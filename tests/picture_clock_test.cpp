@@ -267,6 +267,35 @@ TEST(PictureClock, AShortSlowdownEnds) {
   EXPECT_LT(steps_after_slowdown(165.0, 4, 26'000'000, false), 58.0);
 }
 
+TEST(PictureClock, EverythingCanBeALittleLater) {
+  // A display whose rate is known, but not its moments. After two seconds all pictures come 2 ms later.
+  PictureClock clock;
+  const uint64_t period = Second / 120;
+  const DisplayGrid grid{.periodNanos = period, .spacingNanos = period};
+  std::vector<uint64_t> shown;
+  std::vector<double> positions;
+  uint64_t at = Start;
+  size_t movedAt = 0;
+  for (size_t i = 0; i < 240; ++i) {
+    at += Step;
+    if (i == 120) {
+      clock.move(2'000'000);
+      movedAt = shown.size();
+    }
+    for (const auto& picture : clock.advance(at, at + 4'000'000, Step, grid)) {
+      EXPECT_GE(picture.showNanos, at + 4'000'000);
+      shown.push_back(picture.showNanos);
+      positions.push_back(static_cast<double>(i) + picture.weight);
+    }
+  }
+  ASSERT_GT(movedAt, 200u);
+  for (size_t i = 20; i + 1 < shown.size(); ++i) {
+    EXPECT_EQ(shown[i + 1] - shown[i], i + 1 == movedAt ? period + 2'000'000 : period) << i;
+    // No leap: each picture moves on by about what belongs to one time of the display.
+    EXPECT_NEAR(positions[i + 1] - positions[i], 0.5, 0.02) << i;
+  }
+}
+
 TEST(PictureClock, ALongPauseStartsAnew) {
   PictureClock clock;
   const auto grid = display(165.0);

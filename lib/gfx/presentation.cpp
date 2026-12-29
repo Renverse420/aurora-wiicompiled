@@ -5,6 +5,7 @@
 #include "render_worker.hpp"
 #include "resources.hpp"
 #include "temporal.hpp"
+#include "window_watch.hpp"
 #include "../gx/frame_interpolation.hpp"
 #include "../internal.hpp"
 #include "../window.hpp"
@@ -88,6 +89,7 @@ constexpr double MaxDisplayCredit = 2.0;
 constexpr double AdmitDisplayCredit = 0.75;
 double g_displayCredit = MaxDisplayCredit;
 uint64_t g_displayCreditAt = 0;
+bool g_windowFull = false;
 bool g_displayFull = false;
 
 // Native present offset (see native_present_deadline). Render worker only.
@@ -308,7 +310,10 @@ void report_picture_wait(uint64_t waitNanos, uint64_t latestNanos) noexcept {
   g_displayFull = period != 0 && waitNanos > period / 2 && now_nanos() > latestNanos;
 }
 
-bool take_display_full() noexcept { return std::exchange(g_displayFull, false); }
+bool take_display_full() noexcept {
+  const bool windowFull = std::exchange(g_windowFull, false);
+  return std::exchange(g_displayFull, false) || windowFull;
+}
 
 bool display_shows_interpolation(uint64_t intervalNanos) noexcept {
   const uint64_t period = window::refresh_period_nanos();
@@ -515,6 +520,10 @@ struct SubmittedPicture {
   // The last time somebody asked and it was not done.
   uint64_t waitingNanos = 0;
   std::atomic_uint64_t doneNanos = 0;
+  // Its scene, if that was submitted before the rest, and whether that time is exact: told at once, and not only when
+  // this thread asked.
+  std::atomic_uint64_t sceneDoneNanos = 0;
+  std::atomic_bool sceneExact = false;
 };
 constexpr uint32_t SubmittedPictures = 16;
 std::array<SubmittedPicture, SubmittedPictures> g_submitted{};
@@ -522,8 +531,11 @@ uint32_t g_submittedCount = 0;
 uint32_t g_finishedCount = 0;
 uint64_t g_lastDoneNanos = 0;
 uint64_t g_lastLookNanos = 0;
-uint32_t g_scenesSubmitted = 0;
-std::atomic_uint32_t g_lastSceneDone = 0;
+// What comes after the scene, which only puts it into the window. It may wait for the window as well, so that the
+// shortest of the last ones says how long it takes.
+constexpr uint64_t LongestRest = 2'000'000;
+std::array<uint64_t, 256> g_rests{};
+size_t g_restCount = 0;
 
 // The graphics card's progress only shows when somebody asks.
 void look_at_pictures() noexcept {
@@ -537,6 +549,22 @@ void look_at_pictures() noexcept {
   }
 }
 
+// What the graphics card took for a picture whose scene came first, without what it waited for the window. 0 if that
+// can't be told.
+uint64_t look_at_two_parts(const SubmittedPicture& picture, uint64_t startNanos, uint64_t doneNanos) noexcept {
+  const auto& submission = picture.submission;
+  const uint64_t scene = std::min(picture.sceneDoneNanos.load(std::memory_order_acquire), doneNanos);
+  if (scene == 0) {
+    return 0;
+  }
+  g_rests[g_restCount++ % g_rests.size()] = doneNanos - std::min(std::max(scene, submission.restNanos), doneNanos);
+  const auto end = g_rests.begin() + static_cast<ptrdiff_t>(std::min(g_restCount, g_rests.size()));
+  if (submission.awaitedImage && !picture.sceneExact.load(std::memory_order_relaxed)) {
+    return 0;
+  }
+  return scene - std::min(startNanos, scene) + std::min(*std::min_element(g_rests.begin(), end), LongestRest);
+}
+
 // Looks at the pictures that are done, in order.
 void collect_finished_pictures() noexcept {
   while (g_finishedCount != g_submittedCount) {
@@ -546,17 +574,67 @@ void collect_finished_pictures() noexcept {
       return;
     }
     const auto& submission = picture.submission;
-    if (submission.first && !submission.awaitedImage) {
-      g_pictureWork.note(done - std::min(std::max(submission.submitNanos, g_lastDoneNanos), done));
+    const uint64_t start = std::min(std::max(submission.submitNanos, g_lastDoneNanos), done);
+    const uint64_t work = submission.restNanos != 0 ? look_at_two_parts(picture, start, done) : done - start;
+    if (submission.first && work != 0) {
+      g_pictureWork.note(work);
     }
     const PictureOutcome outcome{.doneNanos = done,
                                  .unfinishedNanos = picture.waitingNanos,
                                  .overdueNanos = submission.overdueNanos,
-                                 .cardBusy = submission.cardBusy,
-                                 .threadBusy = submission.threadBusy};
+                                 .lostNanos = submission.lostNanos,
+                                 .threadBusy = submission.threadBusy,
+                                 .cardBusy = submission.cardBusy};
     note_picture(outcome.shows_too_much_work());
     g_lastDoneNanos = done;
     ++g_finishedCount;
+  }
+}
+
+// The last images of the window, where the system says when each was seen. Render worker, except for when that was.
+struct WindowImage {
+  static constexpr uint64_t NotYet = UINT64_MAX;
+  std::atomic_uint32_t number = 0;
+  uint64_t showNanos = 0;
+  std::atomic_uint64_t seenNanos = NotYet;
+};
+constexpr uint32_t WindowImages = 16;
+std::array<WindowImage, WindowImages> g_images{};
+uint32_t g_nextImage = 1;
+uint32_t g_newestImage = 0;
+WindowWatch g_windowWatch;
+// How much later all pictures should be, for the frame producer.
+std::atomic_uint64_t g_moveNanos = 0;
+
+// Looks at the images that were seen, in order.
+void collect_seen_images() noexcept {
+  for (; g_nextImage != g_newestImage + 1; ++g_nextImage) {
+    const auto& image = g_images[g_nextImage % WindowImages];
+    if (image.number.load(std::memory_order_relaxed) != g_nextImage) {
+      // Not one of these pictures.
+      continue;
+    }
+    const uint64_t seen = image.seenNanos.load(std::memory_order_acquire);
+    if (seen == WindowImage::NotYet) {
+      if (g_newestImage - g_nextImage < WindowImages / 2) {
+        return;
+      }
+      // Never heard of again.
+      continue;
+    }
+    const uint64_t now = now_nanos();
+    if (seen == 0 && g_windowWatch.gave_up(now)) {
+      // Whatever is done, the display doesn't show them: then they are too many.
+      note_picture(true);
+    }
+    const uint64_t period = window::refresh_period_nanos();
+    const auto advice =
+        period != 0 ? g_windowWatch.note(image.showNanos, seen, period, now) : WindowWatch::Advice::None;
+    if (advice == WindowWatch::Advice::LeaveOneOut) {
+      g_windowFull = true;
+    } else if (advice == WindowWatch::Advice::MoveOn) {
+      g_moveNanos.store(period / 4, std::memory_order_relaxed);
+    }
   }
 }
 
@@ -681,6 +759,12 @@ bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures
   }
   const float ahead = g_picturesAhead.load(std::memory_order_relaxed);
   const auto times = picture_times(wanted_spacing(schedule.intervalNanos));
+  // With all of a window's images on their way, one can keep a picture waiting for longer than a time of the display,
+  // but not for two.
+  const uint64_t longestWait = 2 * std::max(times.grid.spacingNanos, times.grid.periodNanos);
+  if (const uint64_t by = g_moveNanos.exchange(0, std::memory_order_relaxed); by != 0) {
+    g_pictureClock.move(by);
+  }
   const uint64_t ready = completeNanos + g_preparation.nanos() + g_pictureWork.nanos() + times.latestLead;
   for (const auto& planned : g_pictureClock.advance(completeNanos, ready, schedule.intervalNanos, times.grid, waited)) {
     pictures.push_back({
@@ -688,6 +772,7 @@ bool plan_pictures(uint64_t completeNanos, std::vector<BlendedPicture>& pictures
         .presentNanos = planned.showNanos - times.earliestLead,
         .latestNanos = planned.showNanos - times.latestLead + times.tolerance,
         .overdueNanos = planned.showNanos - times.latestLead + times.tolerance + times.patience,
+        .lostNanos = planned.showNanos - times.latestLead + times.tolerance + longestWait,
         .weight = planned.weight + ahead,
     });
   }
@@ -719,13 +804,20 @@ bool is_graphics_card_busy() noexcept {
   return g_finishedCount != g_submittedCount;
 }
 
-uint32_t note_scene_submitted() noexcept { return ++g_scenesSubmitted; }
+uint32_t note_scene_submitted() noexcept {
+  g_submitted[g_submittedCount % SubmittedPictures].sceneDoneNanos.store(0, std::memory_order_release);
+  return g_submittedCount;
+}
 
-void note_scene_done(uint32_t number) noexcept { g_lastSceneDone.store(number, std::memory_order_release); }
+void note_scene_done(uint32_t number) noexcept {
+  auto& picture = g_submitted[number % SubmittedPictures];
+  picture.sceneExact.store(!render_worker::is_worker_thread(), std::memory_order_relaxed);
+  picture.sceneDoneNanos.store(now_nanos(), std::memory_order_release);
+}
 
 bool is_scene_done(uint32_t number) noexcept {
   look_at_pictures();
-  return g_lastSceneDone.load(std::memory_order_acquire) == number;
+  return g_submitted[number % SubmittedPictures].sceneDoneNanos.load(std::memory_order_acquire) != 0;
 }
 
 uint32_t note_picture_submitted(const PictureSubmission& submission) noexcept {
@@ -743,6 +835,22 @@ uint32_t note_picture_submitted(const PictureSubmission& submission) noexcept {
 
 void note_picture_done(uint32_t number) noexcept {
   g_submitted[number % SubmittedPictures].doneNanos.store(now_nanos(), std::memory_order_release);
+}
+
+void note_image(uint32_t number, uint64_t showNanos) noexcept {
+  collect_seen_images();
+  auto& image = g_images[number % WindowImages];
+  image.showNanos = showNanos;
+  image.seenNanos.store(WindowImage::NotYet, std::memory_order_relaxed);
+  image.number.store(number, std::memory_order_release);
+  g_newestImage = number;
+}
+
+void note_image_seen(uint32_t number, uint64_t seenNanos) noexcept {
+  auto& image = g_images[number % WindowImages];
+  if (image.number.load(std::memory_order_acquire) == number) {
+    image.seenNanos.store(seenNanos, std::memory_order_release);
+  }
 }
 
 bool is_picture_done(uint32_t number) noexcept {

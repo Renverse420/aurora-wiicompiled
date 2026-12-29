@@ -77,10 +77,14 @@ TEST(PictureBudgetTest, StaysWhileTheComputerKeepsUp) {
 }
 
 TEST(PictureBudgetTest, SinglePicturesDoNotCount) {
-  Show show{165, 2};
+  // One of twelve is left out: still better than half of them. One of six is too many.
+  Show few{165, 2};
   int number = 0;
-  show.run(100.0, [&](double) { return ++number % 6 == 0; });
-  EXPECT_EQ(show.budget.stride(), 1u);
+  few.run(100.0, [&](double) { return ++number % 12 == 0; });
+  EXPECT_EQ(few.budget.stride(), 1u);
+  Show many{165, 2};
+  EXPECT_LT(many.until_change([&](double) { return ++number % 6 == 0; }, 60.0), 2.2);
+  EXPECT_EQ(many.budget.stride(), 2u);
 }
 
 TEST(PictureBudgetTest, OneBadSecondIsNoOverload) {
@@ -244,27 +248,37 @@ TEST(PictureBudgetTest, AnotherRateStartsAfresh) {
   EXPECT_NEAR(show.until_change(9), 2.0, 0.2);
 }
 
-// Due at 1,000.
+// Due at 1,000, and at 3,000 beyond hope.
+constexpr PictureOutcome outcome(uint64_t done, uint64_t unfinished, bool threadBusy, bool cardBusy = false) {
+  return {.doneNanos = done,
+          .unfinishedNanos = unfinished,
+          .overdueNanos = 1000,
+          .lostNanos = 3000,
+          .threadBusy = threadBusy,
+          .cardBusy = cardBusy};
+}
+
 TEST(PictureOutcomeTest, LateWithoutARestIsTooMuchWork) {
-  EXPECT_TRUE((PictureOutcome{.doneNanos = 1200, .unfinishedNanos = 1100, .overdueNanos = 1000, .cardBusy = true}
-                   .shows_too_much_work()));
-  EXPECT_TRUE((PictureOutcome{.doneNanos = 1200, .unfinishedNanos = 1100, .overdueNanos = 1000, .threadBusy = true}
-                   .shows_too_much_work()));
+  EXPECT_TRUE(outcome(1200, 1100, true).shows_too_much_work());
+  EXPECT_TRUE(outcome(1200, 1100, false, true).shows_too_much_work());
 }
 
 TEST(PictureOutcomeTest, LateAfterARestIsNot) {
-  // A Mac at 120 pictures a second with a third of its graphics card in use: the window's next image came late, or the
-  // card ran slowly to save power. Counted as too much work, it went back to 60 again and again.
-  EXPECT_FALSE(
-      (PictureOutcome{.doneNanos = 1200, .unfinishedNanos = 1100, .overdueNanos = 1000}.shows_too_much_work()));
+  // A Mac at 120 pictures a second with less than half of its graphics card in use: it waited for an image that was
+  // still on the screen, for picture after picture. Counted as too much work, it went back to 60 again and again.
+  EXPECT_FALSE(outcome(1200, 1100, false).shows_too_much_work());
+  EXPECT_FALSE(outcome(2900, 2800, false).shows_too_much_work());
+}
+
+TEST(PictureOutcomeTest, SoLateIsTooMuchWorkInAnyCase) {
+  EXPECT_TRUE(outcome(3200, 3100, false).shows_too_much_work());
 }
 
 TEST(PictureOutcomeTest, InTimeIsNot) {
-  EXPECT_FALSE((PictureOutcome{.doneNanos = 900, .unfinishedNanos = 800, .overdueNanos = 1000, .cardBusy = true}
-                    .shows_too_much_work()));
-  // Nobody has looked from 950 to 1,300.
-  EXPECT_FALSE((PictureOutcome{.doneNanos = 1300, .unfinishedNanos = 950, .overdueNanos = 1000, .cardBusy = true}
-                    .shows_too_much_work()));
+  EXPECT_FALSE(outcome(900, 800, true).shows_too_much_work());
+  // Nobody has looked from 950 to 1,300, and from 2,950 to 3,300.
+  EXPECT_FALSE(outcome(1300, 950, true).shows_too_much_work());
+  EXPECT_FALSE(outcome(3300, 2950, false).shows_too_much_work());
 }
 } // namespace
 } // namespace aurora::gfx

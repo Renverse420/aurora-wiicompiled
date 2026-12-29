@@ -9,25 +9,28 @@
 #include <utility>
 
 namespace aurora::gfx {
-// How it went with one picture.
+// How it went with one picture that was shown.
 struct PictureOutcome {
   uint64_t doneNanos = 0;
   // The last time somebody asked and the graphics card was not done with it.
   uint64_t unfinishedNanos = 0;
-  // Not done by then, it is late.
+  // Not done by then, it is late, and very late.
   uint64_t overdueNanos = 0;
-  // The graphics card was still busy with the picture before when it was given this one.
-  bool cardBusy = false;
-  // The thread that makes the pictures had no rest before this one.
+  uint64_t lostNanos = 0;
+  // The thread that makes the pictures had no rest before this one, or the graphics card.
   bool threadBusy = false;
+  bool cardBusy = false;
 
-  // Late alone doesn't mean that. The window may have kept its next image for a while, and a graphics card with little
-  // to do saves power and takes its time: then both rest before each picture. With too much work one of them never
-  // does.
+  // Late alone doesn't mean that: the window may have kept its next image for a while, and a graphics card with little
+  // to do saves power and takes its time.
   [[nodiscard]] constexpr bool shows_too_much_work() const noexcept {
-    // Seen done after its time, but never unfinished after it, it may have been in time.
-    const bool late = doneNanos > overdueNanos && unfinishedNanos > overdueNanos;
-    return late && (cardBusy || threadBusy);
+    return ((threadBusy || cardBusy) && later_than(overdueNanos)) || later_than(lostNanos);
+  }
+
+private:
+  // Seen done after a time, but never unfinished after it, it may have been done by then.
+  [[nodiscard]] constexpr bool later_than(uint64_t nanos) const noexcept {
+    return doneNanos > nanos && unfinishedNanos > nanos;
   }
 };
 
@@ -37,8 +40,9 @@ struct PictureOutcome {
 // thread reports, and any may ask.
 class PictureBudget {
 public:
-  // Another picture, and whether it was too much. `longestStride` is the most times of the display from one picture to
-  // the next with which there are still more pictures than steps, or 0 if the display is too slow for that anyway.
+  // Another picture, and whether it was too much: left out, or as PictureOutcome says. `longestStride` is the most
+  // times of the display from one picture to the next with which there are still more pictures than steps, or 0 if the
+  // display is too slow for that anyway.
   void note(bool tooMuch, uint32_t longestStride, uint64_t nowNanos) noexcept {
     if (longestStride == 0) {
       reset();
@@ -114,7 +118,7 @@ private:
   // Half seconds, and how many bad ones among the last eight are too many.
   static constexpr uint64_t Window = Second / 2;
   static constexpr int TooManyBadWindows = 4;
-  static constexpr uint32_t MostTooMuchPercent = 20;
+  static constexpr uint32_t MostTooMuchPercent = 10;
   // The graphics card needs a moment to get used to another number of pictures.
   static constexpr uint64_t Settling = Second / 2;
   static constexpr uint64_t FirstPatience = 5 * Second;

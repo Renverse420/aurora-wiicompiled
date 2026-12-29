@@ -75,6 +75,17 @@ void PictureClock::reset() noexcept {
   m_delay = 0.0;
 }
 
+void PictureClock::move(uint64_t byNanos) noexcept {
+  if (!m_running) {
+    return;
+  }
+  // As if the last one had been later already.
+  m_show += byNanos;
+  m_wanted += byNanos;
+  m_room.move(static_cast<double>(byNanos));
+  m_slack.move(static_cast<double>(byNanos));
+}
+
 uint64_t PictureClock::next_show(const DisplayGrid& grid) const noexcept {
   const uint64_t spacing = std::max(grid.spacingNanos, grid.periodNanos);
   if (grid.phaseNanos == 0) {
